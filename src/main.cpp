@@ -3,12 +3,17 @@
 #include "sd_manager.h"
 #include "led_sm.h"
 
-#define SD_CS_PIN     3
-#define SD_CHUNK_SIZE 32
+#define SD_CS_PIN       3
+#define SD_CHUNK_SIZE   32
+#define PIN_LED_GREEN   9
+#define PIN_LED_RED     10
+#define STATUS_BLINK_MS 500
 
-static uint8_t s_chunk[SD_CHUNK_SIZE];
-static bool    s_loading       = false;
-static char    s_last_file[16] = {0};  /* filename of the last loaded frame, for blink reload */
+static uint8_t  s_chunk[SD_CHUNK_SIZE];
+static bool     s_loading       = false;
+static char     s_last_file[16] = {0};  /* filename of the last loaded frame, for blink reload */
+static uint32_t s_led_ts        = 0;
+static bool     s_led_on        = false;
 
 /* Request a file from SD and arm the LED SM for loading. */
 static void request_file(const char *filename) {
@@ -20,15 +25,26 @@ static void request_file(const char *filename) {
   }
 }
 
+/* Blink green when MQTT ready, red otherwise. */
+static void status_led_run(void) {
+  if ((uint32_t)(millis() - s_led_ts) < STATUS_BLINK_MS) return;
+  s_led_ts = millis();
+  s_led_on = !s_led_on;
+  bool ready = network_sm_get_state() == NETWORK_SM_READY;
+  digitalWrite(PIN_LED_GREEN, ready && s_led_on  ? LOW : HIGH);
+  digitalWrite(PIN_LED_RED,  !ready && s_led_on  ? LOW : HIGH);
+}
+
 void setup() {
   Serial.begin(115200);
-  while (!Serial);
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_LED_RED,   OUTPUT);
   sd_manager_init(SD_CS_PIN);
   network_configuration_t network_config = {0};
   strcpy(network_config.id,     "lora32u4");
   strcpy(network_config.apn,    "datos.personal.com");
   strcpy(network_config.broker, "broker.hivemq.com");
-  strcpy(network_config.topic,  "test/lora32u4");
+  strcpy(network_config.topic,  "lora32u4/led");
   if (!network_sm_set_configuration(&network_config)) {
 #ifdef DEBUG
     Serial.println(F("Failed to configure Network SM"));
@@ -52,6 +68,8 @@ void loop() {
     Serial.println(net_curr);
   }
 #endif
+
+  status_led_run();
 
   if (network_sm_mqtt_message_available()) {
     char topic[16], payload[16];
