@@ -11,6 +11,7 @@
 
 static uint8_t  s_chunk[SD_CHUNK_SIZE];
 static bool     s_loading       = false;
+static bool     s_boot_done     = false;
 static char     s_last_file[16] = {0};  /* filename of the last loaded frame, for blink reload */
 static uint32_t s_led_ts        = 0;
 static bool     s_led_on        = false;
@@ -41,10 +42,10 @@ void setup() {
   pinMode(PIN_LED_RED,   OUTPUT);
   sd_manager_init(SD_CS_PIN);
   network_configuration_t network_config = {0};
-  strcpy(network_config.id,     "lora32u4");
+  strcpy(network_config.id,     "columna-master");
   strcpy(network_config.apn,    "datos.personal.com");
   strcpy(network_config.broker, "broker.hivemq.com");
-  strcpy(network_config.topic,  "lora32u4/led");
+  strcpy(network_config.topic,  "columna/led");
   if (!network_sm_set_configuration(&network_config)) {
 #ifdef DEBUG
     Serial.println(F("Failed to configure Network SM"));
@@ -114,6 +115,11 @@ void loop() {
     /* File not found or other SD error — abort gracefully */
     led_sm_reset();
     s_loading = false;
+  }
+
+  if (!s_boot_done && !s_loading && sd_manager_get_state() == SD_SM_IDLE) {
+    s_boot_done = true;
+    request_file("FRAME019.BIN");
   }
 
   if (!network_sm_rx_in_progress()) led_sm_run();
