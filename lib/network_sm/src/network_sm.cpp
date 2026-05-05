@@ -4,9 +4,10 @@
 
 static network_sm_state_t   s_state    = NETWORK_SM_INIT;
 static network_configuration_t s_config = {0};
-static uint32_t s_ts       = 0;    // timestamp used for timeouts within each state
-static uint8_t  s_step     = 0;    // sub-step counter for states that issue multiple AT commands
-static bool     s_cmd_sent = false; // prevents re-sending a command before its response arrives
+static uint32_t s_ts            = 0;    // timestamp used for timeouts within each state
+static uint8_t  s_step          = 0;    // sub-step counter for states that issue multiple AT commands
+static bool     s_cmd_sent      = false; // prevents re-sending a command before its response arrives
+static uint8_t  s_reconnect_count = 0;  // consecutive reconnect attempts; triggers modem reset on threshold
 
 // AT line reader state
 static char    s_line[32];   // last complete line received from Serial1
@@ -318,6 +319,7 @@ static network_sm_state_t network_sm_ready(void) {
 
 /**
  * @brief Gracefully disconnect from MQTT and restart from GPRS_CONNECT.
+ * After 3 consecutive failures the modem is software-reset via MODEM_RESET.
  * @note Uses blocking delays; acceptable here since this is an error-recovery path.
  */
 static network_sm_state_t network_sm_reconnect(void) {
@@ -325,7 +327,26 @@ static network_sm_state_t network_sm_reconnect(void) {
   delay(500);
   Serial1.println(F("AT+CMQTTSTOP"));
   delay(1000);
+  if (++s_reconnect_count >= 3) {
+    s_reconnect_count = 0;
+    return NETWORK_SM_MODEM_RESET;
+  }
   return NETWORK_SM_GPRS_CONNECT;
+}
+
+/**
+ * @brief Software-reset the A76XX via AT+CRESET and wait for it to reboot.
+ * @note Waits 10 s (non-blocking) before returning to INIT so the modem firmware
+ *       has enough time to complete its startup sequence.
+ */
+static network_sm_state_t network_sm_modem_reset(void) {
+  if (!s_cmd_sent) {
+    Serial1.println(F("AT+CRESET"));
+    s_ts = millis();
+    s_cmd_sent = true;
+  }
+  if ((uint32_t)(millis() - s_ts) >= 10000) return NETWORK_SM_INIT;
+  return NETWORK_SM_MODEM_RESET;
 }
 
 /** @brief Fatal error sink; the SM halts here until reset. */
@@ -346,6 +367,7 @@ static network_sm_state_t (*s_handlers[])(void) = {
   [NETWORK_SM_READY]          = network_sm_ready,
   [NETWORK_SM_RECONNECT]      = network_sm_reconnect,
   [NETWORK_SM_MQTT_WAIT]      = network_sm_mqtt_wait,
+  [NETWORK_SM_MODEM_RESET]    = network_sm_modem_reset,
   [NETWORK_SM_ERROR]          = network_sm_error,
 };
 
@@ -368,6 +390,7 @@ network_sm_state_t network_sm_run(void) {
     s_cmd_sent = false;
     s_step     = 0;
     serial1_flush_rx();
+    if (next == NETWORK_SM_READY) s_reconnect_count = 0;
   }
   s_state = next;
   return s_state;

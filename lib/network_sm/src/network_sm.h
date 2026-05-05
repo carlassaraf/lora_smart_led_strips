@@ -37,6 +37,7 @@ typedef enum {
   NETWORK_SM_READY,          /**< MQTT session active; processes incoming message URCs. */
   NETWORK_SM_RECONNECT,      /**< Gracefully disconnect and restart from GPRS_CONNECT. */
   NETWORK_SM_MQTT_WAIT,      /**< Unused pass-through; transitions immediately to MQTT_SUBSCRIBE. */
+  NETWORK_SM_MODEM_RESET,    /**< Software-reset the A76XX via AT+CRESET and reinitialize from INIT. */
   NETWORK_SM_ERROR           /**< Fatal error; SM halts here indefinitely. */
 } network_sm_state_t;
 
