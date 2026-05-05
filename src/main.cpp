@@ -120,7 +120,7 @@ void loop() {
   if (!s_boot_done && !s_loading && sd_manager_get_state() == SD_SM_IDLE) {
     s_boot_done = true;
     led_sm_set_rot(100);
-    request_file("FRAME019.BIN");
+    request_file("FRAME003.BIN");
   }
 
   if (!network_sm_rx_in_progress()) led_sm_run();
