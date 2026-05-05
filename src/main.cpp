@@ -119,6 +119,7 @@ void loop() {
 
   if (!s_boot_done && !s_loading && sd_manager_get_state() == SD_SM_IDLE) {
     s_boot_done = true;
+    led_sm_set_rot(100);
     request_file("FRAME019.BIN");
   }
 
