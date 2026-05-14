@@ -42,12 +42,12 @@ static void show_all(void) {
     }
 }
 
-/* Rotate buffer left by 1 LED (3 bytes): LED[0] wraps to the end. */
+/* Rotate buffer right by 1 LED (3 bytes): LED[last] wraps to the start. */
 static void rotate_one(void) {
     uint8_t tmp[3];
-    memcpy(tmp, s_pix_buf, 3);
-    memmove(s_pix_buf, s_pix_buf + 3, LED_BUF_SIZE - 3);
-    memcpy(s_pix_buf + LED_BUF_SIZE - 3, tmp, 3);
+    memcpy(tmp, s_pix_buf + LED_BUF_SIZE - 3, 3);
+    memmove(s_pix_buf + 3, s_pix_buf, LED_BUF_SIZE - 3);
+    memcpy(s_pix_buf, tmp, 3);
 }
 
 void led_sm_init(void) {
