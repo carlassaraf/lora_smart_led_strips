@@ -150,4 +150,7 @@ for i in range(NUM_LEDS):
 
 write_frame("FRAME021.BIN", frame)
 
-print("Listo: 21 frames generados.")
+# FRAME 22: Todo amarillo
+write_frame("FRAME022.BIN", [(255,255,0)]*NUM_LEDS)
+
+print("Listo: 22 frames generados.")
