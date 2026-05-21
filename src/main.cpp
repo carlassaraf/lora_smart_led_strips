@@ -12,7 +12,6 @@
 
 static uint8_t  s_chunk[SD_CHUNK_SIZE];
 static bool     s_loading          = false;
-static bool     s_boot_done        = false;
 static char     s_last_file[16]    = {0};  /* filename of the last loaded frame, for blink reload */
 static uint32_t s_led_ts           = 0;
 static bool     s_led_on           = false;
@@ -87,9 +86,9 @@ void loop() {
       }
     } else if (is_ready && s_no_conn_active && !s_loading) {
       s_no_conn_active = false;
-      led_sm_set_blink(0);
       led_sm_reset();
-      request_file("FRAME021.BIN");
+      request_file("FRAME003.BIN");
+      led_sm_set_rot(100);
     }
   }
 
@@ -136,11 +135,6 @@ void loop() {
     /* File not found or other SD error — abort gracefully */
     led_sm_reset();
     s_loading = false;
-  }
-
-  if (!s_boot_done && !s_loading && sd_manager_get_state() == SD_SM_IDLE) {
-    s_boot_done = true;
-    request_file("FRAME021.BIN");
   }
 
   if (!network_sm_rx_in_progress()) led_sm_run();
