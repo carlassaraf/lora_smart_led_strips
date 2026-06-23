@@ -8,12 +8,20 @@
 
 #include "flash_manager.h"
 #include "led_sm.h"
+#include <avr/wdt.h>
+
+/* Runs before main() in the AVR startup sequence. Clears MCUSR and disables
+ * the watchdog so the Caterina bootloader doesn't see WDRF on the next reset
+ * and mistakenly enter DFU mode. */
+void wdt_init(void) __attribute__((naked, used, section(".init3")));
+void wdt_init(void) { MCUSR = 0; wdt_disable(); }
 
 #define FLASH_CS_PIN     12
-#define CHUNK_SIZE      32
-#define PIN_LED_GREEN    9
-#define PIN_LED_RED     10
-#define PIN_OUT_LED     11
+#define CHUNK_SIZE       32
+#define FRAME_COUNT      22
+#define PIN_LED_GREEN     9
+#define PIN_LED_RED      10
+#define PIN_OUT_LED      11
 #define STATUS_BLINK_MS 500
 
 static uint8_t  s_chunk[CHUNK_SIZE];
@@ -43,8 +51,9 @@ static void handle_payload(const char *payload) {
   } else if (strncmp(payload, "ROT:", 4) == 0) {
     led_sm_set_rot((uint16_t)atoi(payload + 4));
   } else if (!s_loading) {
-    char filename[] = "FRAME000.BIN";
     uint16_t n = (uint16_t)atoi(payload);
+    if (n < 1 || n > FRAME_COUNT) return;
+    char filename[] = "FRAME000.BIN";
     filename[7] = '0' + (n % 10);
     filename[6] = '0' + ((n / 10) % 10);
     filename[5] = '0' + ((n / 100) % 10);
@@ -92,14 +101,17 @@ void setup() {
   strcpy(network_config.broker, "broker.hivemq.com");
   strcpy(network_config.topic,  "columna/led");
   if (!network_sm_set_configuration(&network_config)) {
-    while (1);
+    wdt_enable(WDTO_15MS);
+    while (1);   /* watchdog resets the device */
   }
 #endif
 
   led_sm_init();
+  wdt_enable(WDTO_8S);
 }
 
 void loop() {
+  wdt_reset();
 
 #ifdef UART_INPUT
   uart_sm_run();
@@ -160,7 +172,8 @@ void loop() {
       led_sm_finish();
       s_loading = false;
     }
-  } else if (s_loading && flash_manager_get_state() == FLASH_SM_IDLE) {
+  } else if (s_loading && (flash_manager_get_state() == FLASH_SM_IDLE
+                         || flash_manager_get_state() == FLASH_SM_ERROR)) {
     led_sm_reset();
     s_loading = false;
   }
