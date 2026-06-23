@@ -1,16 +1,47 @@
-NUM_LEDS = 100
+"""
+gen_frames.py — Generate NeoPixel frame files for the LoRa RGB controller.
 
-def write_frame(filename, pixels):
-    assert len(pixels) == NUM_LEDS
-    data = bytearray()
-    for r, g, b in pixels:
-        data += bytes([b, r, g])  # BRG
-    with open(filename, "wb") as f:
-        f.write(data)
-    print(f"{filename}: {len(data)} bytes")
+Each frame is a fixed 300-byte binary file encoding the colour of 100 LEDs in
+BRG order (Blue, Red, Green), which is the byte order the WS2812 variant on
+this hardware expects. 100 LEDs × 3 bytes = 300 bytes per frame.
+
+Flash layout (W25Q128 SPI flash, CS on D12):
+  Frame N (1-indexed) starts at address (N-1) × 300.
+  22 frames = 6 600 bytes, contained within the first two 4 KB sectors
+  (0x000000 – 0x000FFF and 0x001000 – 0x001FFF).
+
+Usage:
+  cd tools
+  python3 gen_frames.py          # writes FRAME001.BIN … FRAME022.BIN here
+  # then re-run the flash_programmer workflow to load them onto the device
+
+Adding or modifying a frame:
+  1. Build a list of (R, G, B) tuples with exactly NUM_LEDS entries.
+  2. Call write_frame("FRAMEnnn.BIN", frame) with a zero-padded 3-digit number.
+  3. Re-run this script and re-flash (platformio.ini workflow, Step 2).
+
+Reserved frames:
+  FRAME003 — startup frame (rainbow), shown on boot in UART mode
+  FRAME022 — no-connection indicator (solid yellow), shown in MQTT mode
+             until the broker connection is established
+"""
 
 import colorsys
 import math
+import random
+
+NUM_LEDS = 100
+
+
+def write_frame(filename, pixels):
+    """Write a list of (R, G, B) tuples as a BRG-order binary frame file."""
+    assert len(pixels) == NUM_LEDS, f"Expected {NUM_LEDS} LEDs, got {len(pixels)}"
+    data = bytearray()
+    for r, g, b in pixels:
+        data += bytes([b, r, g])  # hardware expects BRG, not RGB
+    with open(filename, "wb") as f:
+        f.write(data)
+    print(f"{filename}: {len(data)} bytes")
 
 # FRAME 1: cian → verde
 frame = [(0, 200, int(200*(NUM_LEDS-1-i)/(NUM_LEDS-1))) for i in range(NUM_LEDS)]
@@ -119,7 +150,6 @@ for i in range(NUM_LEDS):
 write_frame("FRAME018.BIN", frame)
 
 # FRAME 19: ruido random
-import random
 frame = [(random.randint(0,255), random.randint(0,255), random.randint(0,255)) for _ in range(NUM_LEDS)]
 write_frame("FRAME019.BIN", frame)
 

@@ -1,3 +1,14 @@
+/**
+ * @file led_sm.cpp
+ * @brief NeoPixel LED state machine implementation.
+ *
+ * Three strips share one pixel buffer (s_pix_buf). show_all() clocks the same
+ * buffer out to each data pin in sequence, so all strips display identically.
+ *
+ * StaticNeoPixel replaces Adafruit_NeoPixel's internal heap allocation with a
+ * static buffer to avoid heap fragmentation on the ATmega32U4's 2.5 KB SRAM.
+ */
+
 #include "led_sm.h"
 #include <Adafruit_NeoPixel.h>
 #include <Arduino.h>
@@ -6,15 +17,15 @@
 static const uint8_t PINS[]  = {18, 19, 20};
 static const uint8_t N_PINS  = sizeof(PINS);
 
-/* Buffer en .bss — sin malloc, sin heap, layout determinístico */
+/* Pixel buffer in .bss — avoids heap fragmentation on 2.5 KB SRAM. */
 static uint8_t s_pix_buf[LED_BUF_SIZE];
 
-/* Subclase que reemplaza el malloc interno de NeoPixel por s_pix_buf */
+/* Adafruit_NeoPixel subclass that points pixels at s_pix_buf instead of malloc. */
 class StaticNeoPixel : public Adafruit_NeoPixel {
 public:
     StaticNeoPixel(uint16_t n, uint8_t p, neoPixelType t)
-        : Adafruit_NeoPixel(0, p, t) {  /* 0 LEDs → no malloc en la base */
-        free(pixels);                   /* libera el malloc(0) de la base  */
+        : Adafruit_NeoPixel(0, p, t) {  /* 0 LEDs → base skips malloc  */
+        free(pixels);                   /* release the malloc(0) pointer */
         numLEDs  = n;
         numBytes = n * 3;
         pixels   = s_pix_buf;
@@ -62,7 +73,6 @@ void led_sm_start(void) {
     s_state  = LED_LOADING;
 }
 
-/* Escribe chunk directo en el buffer estático — sin copia extra */
 void led_sm_feed(uint8_t *data, uint16_t len) {
     if (s_state != LED_LOADING) return;
     uint16_t space = LED_BUF_SIZE - s_offset;
@@ -116,7 +126,7 @@ void led_sm_run(void) {
         }
         return;
     }
-    /* LED_BLINK_RELOAD: main.cpp re-feeds the frame via SD; after finish() loops back to SENDING */
+    /* LED_BLINK_RELOAD: main.cpp re-feeds the frame from flash; finish() returns to SENDING. */
 }
 
 bool led_sm_done(void)  { return s_state == LED_DONE; }
