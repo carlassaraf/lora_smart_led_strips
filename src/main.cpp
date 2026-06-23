@@ -1,3 +1,29 @@
+/**
+ * @file main.cpp
+ * @brief LoRa32u4II LED controller — W25Q128 flash + 3× NeoPixel strips.
+ *
+ * Two input modes, selected at compile time via platformio.ini:
+ *   -DUART_INPUT  USB CDC serial receives commands directly.
+ *                 Startup frame (FRAME003) is shown automatically on boot.
+ *   (default)     SX1276 LoRa radio receives MQTT commands over GPRS.
+ *                 A no-connection animation (FRAME022) plays until connected.
+ *
+ * Command format (shared by both modes):
+ *   "1".."22"   — load and display that frame
+ *   "BLK:<ms>"  — set blink interval (0 = off)
+ *   "ROT:<ms>"  — set rotation interval (0 = off)
+ *
+ * Hardware (custom PCB, ATmega32U4 @ 8 MHz):
+ *   D4        LoRa SX1276 RST  (pulse LOW for POR before SPI)
+ *   D8        LoRa SX1276 NSS  (active-LOW; keep HIGH before SPI init)
+ *   D12       W25Q128 /CS
+ *   D14/15/16 SPI MISO/SCK/MOSI (shared: flash + LoRa)
+ *   D18/19/20 NeoPixel data (3 strips × 100 LEDs, BRG order)
+ *   D9        Green status LED (active-LOW)
+ *   D10       Red status LED   (active-LOW)
+ *   D11       External status LED (active-LOW)
+ */
+
 #include <Arduino.h>
 
 #ifdef UART_INPUT

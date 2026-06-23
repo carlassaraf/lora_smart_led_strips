@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Sends FRAME001.BIN … FRAME022.BIN to the Arduino flash programmer over serial.
+flash_programmer.py — Transfer FRAME*.BIN files to the W25Q128 SPI flash.
+
+This script is Step 2b of the programming workflow. The board must already be
+running the flash_programmer firmware (pio run -e flash_programmer -t upload).
 
 Requirements:
     pip install pyserial
@@ -8,10 +11,28 @@ Requirements:
 Usage:
     python3 tools/flash_programmer.py <port> [baud]
 
-    <port>  Serial port, e.g. /dev/ttyACM0, /dev/cu.usbmodem*, COM3
-    [baud]  Optional baud rate (default 115200)
+    <port>   Serial port of the device, e.g.:
+               /dev/cu.usbmodem2101   (macOS)
+               /dev/ttyACM0           (Linux)
+               COM3                   (Windows)
+    [baud]   Optional baud rate (default 115200)
 
-The .BIN files must be in the same directory as this script.
+The FRAME*.BIN files are read from the same directory as this script.
+
+Protocol (host → AVR per frame):
+    SYNC1 (0xAA) | SYNC2 (0x55) | frame_num (1 byte) |
+    length_high (1 byte) | length_low (1 byte) |
+    data (300 bytes) | XOR checksum (1 byte)
+
+    Checksum = frame_num XOR data[0] XOR data[1] … XOR data[299]
+
+AVR responses:
+    "READY"       broadcast every 2 s while waiting for the first frame
+    "K:<n>/<total>"  frame accepted and written (e.g. "K:1/22")
+    "E"           frame rejected (bad checksum or length); script retries up to 3×
+
+If a frame fails all 3 retries the script reports an error and continues with
+the remaining frames. Exit code is 0 only if every frame was written successfully.
 """
 
 import serial

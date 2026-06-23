@@ -1,3 +1,18 @@
+/**
+ * @file diag.cpp
+ * @brief Standalone hardware diagnostic — flash JEDEC + frame dump + NeoPixel colour cycle.
+ *
+ * Build and upload with the dedicated PlatformIO environment:
+ *   pio run -e diag -t upload
+ *
+ * Open the serial monitor at 115200 baud. After a 5-second countdown the sketch:
+ *   1. Reads the W25Q128 JEDEC ID (expects 0xEF ?? 0x18).
+ *   2. Dumps the first 30 bytes of all 22 frames in hex.
+ *   3. Cycles all three NeoPixel strips: red → green → blue → off.
+ *
+ * This environment is self-contained — it does not include main.cpp or flash_programmer.cpp.
+ */
+
 #include <Arduino.h>
 #include <SPI.h>
 #include <Adafruit_NeoPixel.h>

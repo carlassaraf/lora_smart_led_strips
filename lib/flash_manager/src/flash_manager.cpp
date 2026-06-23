@@ -1,3 +1,15 @@
+/**
+ * @file flash_manager.cpp
+ * @brief Non-blocking W25Q128 SPI flash reader implementation.
+ *
+ * State machine flow per request:
+ *   IDLE → READ → DATA_READY  (repeated per chunk)
+ *        → DATA_READY → IDLE  (on last chunk, after consume())
+ *
+ * ERROR is entered if the JEDEC check fails at init or on a retry. Calling
+ * flash_manager_request_file() from ERROR resets to INIT for an automatic retry.
+ */
+
 #include "flash_manager.h"
 #include <Arduino.h>
 #include <SPI.h>
