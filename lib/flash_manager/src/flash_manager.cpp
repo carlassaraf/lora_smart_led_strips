@@ -5,8 +5,7 @@
 #define W25Q_CMD_READ   0x03
 #define W25Q_CMD_JEDEC  0x9F
 #define W25Q_MFR        0xEF   /* Winbond */
-#define W25Q_MEM_TYPE   0x40
-#define W25Q_CAPACITY   0x18   /* 128 Mbit */
+#define W25Q_CAPACITY   0x18   /* 128 Mbit — mem-type byte varies by sub-variant */
 
 #define FRAME_SIZE      300U
 
@@ -22,29 +21,18 @@ static bool             s_eof        = false;
 /* ATmega32U4 @ 8 MHz: hardware SPI maxes at 4 MHz regardless of this setting. */
 static const SPISettings s_spi(8000000UL, MSBFIRST, SPI_MODE0);
 
+/* Reached only on error-retry (flash_manager_request_file resets ERROR→INIT). */
 static flash_sm_state_t flash_sm_init(void) {
   if (s_cs_pin < 0) return FLASH_SM_ERROR;
-  pinMode(s_cs_pin, OUTPUT);
-  digitalWrite(s_cs_pin, HIGH);
-  SPI.begin();
   SPI.beginTransaction(s_spi);
   digitalWrite(s_cs_pin, LOW);
   SPI.transfer(W25Q_CMD_JEDEC);
-  uint8_t mfr = SPI.transfer(0x00);
-  uint8_t mem = SPI.transfer(0x00);
-  uint8_t cap = SPI.transfer(0x00);
+  uint8_t mfr = SPI.transfer(0x00);   /* manufacturer */
+  SPI.transfer(0x00);                  /* memory type — ignored */
+  uint8_t cap = SPI.transfer(0x00);   /* capacity */
   digitalWrite(s_cs_pin, HIGH);
   SPI.endTransaction();
-  if (mfr != W25Q_MFR || mem != W25Q_MEM_TYPE || cap != W25Q_CAPACITY) {
-#ifdef DEBUG
-    Serial.println(F("Flash: JEDEC mismatch"));
-#endif
-    return FLASH_SM_ERROR;
-  }
-#ifdef DEBUG
-  Serial.println(F("Flash: init OK"));
-#endif
-  return FLASH_SM_IDLE;
+  return (mfr == W25Q_MFR && cap == W25Q_CAPACITY) ? FLASH_SM_IDLE : FLASH_SM_ERROR;
 }
 
 static flash_sm_state_t flash_sm_idle(void) {
@@ -85,7 +73,25 @@ static flash_sm_state_t (*s_handlers[])(void) = {
 
 void flash_manager_init(uint8_t cs_pin) {
   s_cs_pin = (int8_t)cs_pin;
-  s_state  = FLASH_SM_INIT;
+  digitalWrite(s_cs_pin, HIGH); pinMode(s_cs_pin, OUTPUT);
+  SPI.begin();
+
+  /* Check JEDEC here, synchronously, while SPI is freshly initialised and
+   * before led_sm_init() / NeoPixel show() can alter port-B or timer state. */
+  SPI.beginTransaction(s_spi);
+  digitalWrite(s_cs_pin, LOW);
+  SPI.transfer(W25Q_CMD_JEDEC);
+  uint8_t mfr = SPI.transfer(0x00);
+  uint8_t mem = SPI.transfer(0x00);
+  uint8_t cap = SPI.transfer(0x00);
+  digitalWrite(s_cs_pin, HIGH);
+  SPI.endTransaction();
+
+  if (mfr == W25Q_MFR && cap == W25Q_CAPACITY) {
+    s_state = FLASH_SM_IDLE;
+  } else {
+    s_state = FLASH_SM_ERROR;
+  }
 }
 
 bool flash_manager_request_file(const char *filename, uint8_t *buf, uint16_t buf_size) {
