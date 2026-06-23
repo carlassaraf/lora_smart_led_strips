@@ -48,8 +48,9 @@ void wdt_init(void) { MCUSR = 0; wdt_disable(); }
 #define PIN_LED_RED         10
 #define PIN_OUT_LED         11
 #define STATUS_BLINK_MS    500
-#define RANDOM_INTERVAL_MS (60UL * 1000UL)
-#define RANDOM_SKIP_FRAME   21
+#define RANDOM_INTERVAL_MS  (60UL * 1000UL)
+#define NO_CONN_TIMEOUT_MS  (60UL * 1000UL)   /* max wait for MQTT before starting anyway */
+#define RANDOM_SKIP_FRAME    21
 
 static uint8_t  s_chunk[CHUNK_SIZE];
 static bool     s_loading        = false;
@@ -57,6 +58,7 @@ static char     s_last_file[16]  = {0};
 static uint32_t s_led_ts         = 0;
 static bool     s_led_on         = false;
 static bool     s_no_conn_active = false;
+static uint32_t s_no_conn_ts     = 0;
 static bool     s_random_armed   = false;
 static uint32_t s_random_ts      = 0;
 
@@ -134,18 +136,22 @@ void loop() {
   uart_sm_run();
   network_sm_run();
 
-  {
-    bool is_ready = (network_sm_get_state() == NETWORK_SM_READY);
-    if (!is_ready && !s_no_conn_active && !s_loading) {
-      /* No connection — load yellow frame and blink. */
-      request_file("FRAME022.BIN");
-      if (s_loading) {
-        s_no_conn_active = true;
-        s_random_armed   = false;
-        led_sm_set_blink(200);
-      }
-    } else if (is_ready && s_no_conn_active && !s_loading) {
-      /* Just connected — show startup frame and arm random rotation. */
+  bool is_ready = (network_sm_get_state() == NETWORK_SM_READY);
+  bool timed_out = (uint32_t)(millis() - s_no_conn_ts) >= NO_CONN_TIMEOUT_MS;
+
+  if (!is_ready && !s_no_conn_active && !s_loading && !timed_out) {
+    /* No connection — load yellow frame and blink. */
+    request_file("FRAME022.BIN");
+    if (s_loading) {
+      s_no_conn_active = true;
+      s_no_conn_ts     = millis();
+      s_random_armed   = false;
+      led_sm_set_blink(200);
+    }
+  }
+
+  if (s_no_conn_active && !s_loading) {
+    if (is_ready || timed_out) {
       s_no_conn_active = false;
       led_sm_reset();
       request_file("FRAME003.BIN");
