@@ -74,7 +74,7 @@ void setup() {
     }
 
     /* ---- Flash test ---- */
-    Serial.println(F("\n=== FLASH (CS=D7) ==="));
+    Serial.println(F("\n=== FLASH (CS=D12) ==="));
     flash_init();
 
     if (!flash_jedec()) {
