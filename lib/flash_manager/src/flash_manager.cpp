@@ -88,21 +88,12 @@ void flash_manager_init(uint8_t cs_pin) {
   digitalWrite(s_cs_pin, HIGH); pinMode(s_cs_pin, OUTPUT);
   SPI.begin();
 
-  /* Check JEDEC here, synchronously, while SPI is freshly initialised and
-   * before led_sm_init() / NeoPixel show() can alter port-B or timer state. */
-  SPI.beginTransaction(s_spi);
-  digitalWrite(s_cs_pin, LOW);
-  SPI.transfer(W25Q_CMD_JEDEC);
-  uint8_t mfr = SPI.transfer(0x00);
-  uint8_t mem = SPI.transfer(0x00);
-  uint8_t cap = SPI.transfer(0x00);
-  digitalWrite(s_cs_pin, HIGH);
-  SPI.endTransaction();
-
-  if (mfr == W25Q_MFR && cap == W25Q_CAPACITY) {
-    s_state = FLASH_SM_IDLE;
-  } else {
-    s_state = FLASH_SM_ERROR;
+  /* Retry the JEDEC check a few times — the first SPI transaction right after
+   * SPI.begin() can be unreliable and return garbage on some hardware. */
+  for (uint8_t i = 0; i < 3; i++) {
+    s_state = flash_sm_init();
+    if (s_state == FLASH_SM_IDLE) break;
+    delay(10);
   }
 }
 
