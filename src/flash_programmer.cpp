@@ -14,7 +14,7 @@
 #include <Arduino.h>
 #include <SPI.h>
 
-#define FLASH_CS_PIN  5
+#define FLASH_CS_PIN  12
 
 #define FRAME_SIZE    300U
 #define FRAME_COUNT   22U
@@ -115,28 +115,35 @@ void setup() {
    * Instead we broadcast "READY" every 2 s so the host can connect late. */
   delay(500);
 
-  pinMode(FLASH_CS_PIN, OUTPUT);
-  digitalWrite(FLASH_CS_PIN, HIGH);
+  /* Pre-load PORT HIGH before making D4 output so the RST pulse is clean. */
+  digitalWrite(4, HIGH); pinMode(4, OUTPUT);
+  digitalWrite(4, LOW);
+  delay(10);
+  digitalWrite(4, HIGH);
+  delay(50);
+
+  /* Pre-load HIGH before OUTPUT to prevent the brief LOW glitch that would
+   * select the LoRa (D8) or flash (D7) and latch MISO LOW. */
+  digitalWrite(8, HIGH); pinMode(8, OUTPUT);
+  digitalWrite(FLASH_CS_PIN, HIGH); pinMode(FLASH_CS_PIN, OUTPUT);
   SPI.begin();
 
   Serial.println(F("=== W25Q128 Flash Programmer ==="));
+
+  /* Retry JEDEC until it passes — never go silent.  Python looks for READY
+   * but will also see and report any "JEDEC FAIL" line printed here. */
   bool flash_ok = flash_check_jedec();
-  if (!flash_ok) {
-    /* JEDEC bytes already printed above — if all 0xFF: SPI wiring problem.
-     * If unexpected mfr: clone chip with different ID. */
-    Serial.println(F("ERROR: unexpected JEDEC — check CS/MOSI/MISO/SCK wiring"));
-    while (1) { delay(5000); }
+  while (!flash_ok) {
+    Serial.println(F("JEDEC FAIL — retrying in 2 s (check CS=D12 / MISO / MOSI / SCK)"));
+    delay(2000);
+    flash_ok = flash_check_jedec();
   }
   Serial.println(F("Flash: W25Q128 OK"));
 
-  Serial.println(F("Erasing sectors..."));
-  flash_sector_erase(0x000000UL);
-  flash_sector_erase(0x001000UL);
-  Serial.println(F("Erase done."));
-
   uint8_t  frames_done   = 0;
   uint32_t last_ready_ms = 0;
-  bool     connected     = false;   /* stops READY once host starts sending */
+  bool     connected     = false;
+  bool     erased        = false;   /* erase on first frame, not at startup */
 
   while (frames_done < FRAME_COUNT) {
 
@@ -151,6 +158,13 @@ void setup() {
     int16_t b = (int16_t)(uint8_t)Serial.read();
     if ((uint8_t)b != SYNC1) continue;
     connected = true;   /* stop READY broadcasts — host is now active */
+
+    /* Erase on first contact so an accidental reset never silently wipes flash. */
+    if (!erased) {
+      flash_sector_erase(0x000000UL);
+      flash_sector_erase(0x001000UL);
+      erased = true;
+    }
 
     b = read_byte(500);
     if (b < 0 || (uint8_t)b != SYNC2) continue;
