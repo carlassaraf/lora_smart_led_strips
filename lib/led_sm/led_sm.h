@@ -64,4 +64,7 @@ bool led_sm_blink_reload_needed(void);
 /** @brief Set rotation interval in ms (1 LED right per tick); 0 disables. Mutually exclusive with blink. */
 void led_sm_set_rot(uint16_t interval_ms);
 
+/** @brief Zero blink and rotation intervals without changing state; call before request_file() to prevent inherited animation carrying over to the new frame. */
+void led_sm_clear_animation(void);
+
 #endif

@@ -151,6 +151,11 @@ void led_sm_set_blink(uint16_t interval_ms) {
 
 bool led_sm_blink_reload_needed(void) { return s_state == LED_BLINK_RELOAD; }
 
+void led_sm_clear_animation(void) {
+    s_blink_interval = 0;
+    s_rot_interval   = 0;
+}
+
 void led_sm_set_rot(uint16_t interval_ms) {
     s_rot_interval   = interval_ms;
     s_blink_interval = 0;
