@@ -2,13 +2,17 @@
  * @file main.cpp
  * @brief LoRa32u4II LED controller — W25Q128 flash + 3× NeoPixel strips.
  *
- * Two input modes, selected at compile time via platformio.ini:
- *   -DUART_INPUT  USB CDC serial receives commands directly.
- *                 Startup frame (FRAME003) is shown automatically on boot.
- *   (default)     SX1276 LoRa radio receives MQTT commands over GPRS.
- *                 A no-connection animation (FRAME022) plays until connected.
+ * UART (USB-CDC) and MQTT (LoRa GPRS) are both always active. Commands from
+ * either source are treated identically.
  *
- * Command format (shared by both modes):
+ * Behaviour:
+ *   No MQTT connection    — FRAME022 (yellow) plays with 200 ms blink.
+ *                           UART commands still work and override the yellow frame.
+ *   Connection establishes — FRAME003 plays; random frame rotates every 60 s.
+ *                            FRAME021 is excluded from the random pool.
+ *   Any command received  — executed immediately; random cycling is cancelled.
+ *
+ * Command format (UART or MQTT):
  *   "1".."22"   — load and display that frame
  *   "BLK:<ms>"  — set blink interval (0 = off)
  *   "ROT:<ms>"  — set rotation interval (0 = off)
@@ -25,13 +29,8 @@
  */
 
 #include <Arduino.h>
-
-#ifdef UART_INPUT
-#  include "uart_sm.h"
-#else
-#  include "network_sm.h"
-#endif
-
+#include "uart_sm.h"
+#include "network_sm.h"
 #include "flash_manager.h"
 #include "led_sm.h"
 #include <avr/wdt.h>
@@ -42,25 +41,24 @@
 void wdt_init(void) __attribute__((naked, used, section(".init3")));
 void wdt_init(void) { MCUSR = 0; wdt_disable(); }
 
-#define FLASH_CS_PIN     12
-#define CHUNK_SIZE       32
-#define FRAME_COUNT      22
-#define PIN_LED_GREEN     9
-#define PIN_LED_RED      10
-#define PIN_OUT_LED      11
-#define STATUS_BLINK_MS 500
+#define FLASH_CS_PIN        12
+#define CHUNK_SIZE          32
+#define FRAME_COUNT         22
+#define PIN_LED_GREEN        9
+#define PIN_LED_RED         10
+#define PIN_OUT_LED         11
+#define STATUS_BLINK_MS    500
+#define RANDOM_INTERVAL_MS (60UL * 1000UL)
+#define RANDOM_SKIP_FRAME   21
 
 static uint8_t  s_chunk[CHUNK_SIZE];
 static bool     s_loading        = false;
 static char     s_last_file[16]  = {0};
 static uint32_t s_led_ts         = 0;
 static bool     s_led_on         = false;
-
-#ifdef UART_INPUT
-static bool     s_startup_done   = false;
-#else
 static bool     s_no_conn_active = false;
-#endif
+static bool     s_random_armed   = false;
+static uint32_t s_random_ts      = 0;
 
 static void request_file(const char *filename) {
   if (flash_manager_request_file(filename, s_chunk, CHUNK_SIZE)) {
@@ -72,6 +70,7 @@ static void request_file(const char *filename) {
 }
 
 static void handle_payload(const char *payload) {
+  s_random_armed = false;
   if (strncmp(payload, "BLK:", 4) == 0) {
     led_sm_set_blink((uint16_t)atoi(payload + 4));
   } else if (strncmp(payload, "ROT:", 4) == 0) {
@@ -79,6 +78,7 @@ static void handle_payload(const char *payload) {
   } else if (!s_loading) {
     uint16_t n = (uint16_t)atoi(payload);
     if (n < 1 || n > FRAME_COUNT) return;
+    led_sm_clear_animation();   /* stop inherited blink/rot before loading new frame */
     char filename[] = "FRAME000.BIN";
     filename[7] = '0' + (n % 10);
     filename[6] = '0' + ((n / 10) % 10);
@@ -91,16 +91,10 @@ static void status_led_run(void) {
   if ((uint32_t)(millis() - s_led_ts) < STATUS_BLINK_MS) return;
   s_led_ts = millis();
   s_led_on = !s_led_on;
-#ifdef UART_INPUT
-  digitalWrite(PIN_LED_GREEN, s_led_on ? LOW : HIGH);
-  digitalWrite(PIN_OUT_LED,   s_led_on ? LOW : HIGH);
-  digitalWrite(PIN_LED_RED,   HIGH);
-#else
   bool ready = (network_sm_get_state() == NETWORK_SM_READY);
   digitalWrite(PIN_LED_GREEN,  ready && s_led_on ? LOW : HIGH);
   digitalWrite(PIN_OUT_LED,    ready && s_led_on ? LOW : HIGH);
   digitalWrite(PIN_LED_RED,   !ready && s_led_on ? LOW : HIGH);
-#endif
 }
 
 void setup() {
@@ -116,11 +110,10 @@ void setup() {
   digitalWrite(4, HIGH); delay(50);
   digitalWrite(8, HIGH); pinMode(8, OUTPUT);   /* LoRa NSS deselect */
 
+  randomSeed(micros());
   flash_manager_init(FLASH_CS_PIN);
-
-#ifdef UART_INPUT
   uart_sm_init();
-#else
+
   network_configuration_t network_config = {0};
   strcpy(network_config.id,     "columna-master");
   strcpy(network_config.apn,    "datos.personal.com");
@@ -130,7 +123,6 @@ void setup() {
     wdt_enable(WDTO_15MS);
     while (1);   /* watchdog resets the device */
   }
-#endif
 
   led_sm_init();
   wdt_enable(WDTO_8S);
@@ -139,14 +131,28 @@ void setup() {
 void loop() {
   wdt_reset();
 
-#ifdef UART_INPUT
   uart_sm_run();
+  network_sm_run();
 
-  if (!s_startup_done && !s_loading
-      && flash_manager_get_state() == FLASH_SM_IDLE) {
-    s_startup_done = true;
-    request_file("FRAME003.BIN");
-    led_sm_set_rot(100);
+  {
+    bool is_ready = (network_sm_get_state() == NETWORK_SM_READY);
+    if (!is_ready && !s_no_conn_active && !s_loading) {
+      /* No connection — load yellow frame and blink. */
+      request_file("FRAME022.BIN");
+      if (s_loading) {
+        s_no_conn_active = true;
+        s_random_armed   = false;
+        led_sm_set_blink(200);
+      }
+    } else if (is_ready && s_no_conn_active && !s_loading) {
+      /* Just connected — show startup frame and arm random rotation. */
+      s_no_conn_active = false;
+      led_sm_reset();
+      request_file("FRAME003.BIN");
+      led_sm_set_rot(100);
+      s_random_ts    = millis();
+      s_random_armed = true;
+    }
   }
 
   if (uart_sm_message_available()) {
@@ -155,33 +161,24 @@ void loop() {
     handle_payload(payload);
   }
 
-#else
-
-  network_sm_run();
-
-  {
-    bool is_ready = (network_sm_get_state() == NETWORK_SM_READY);
-    if (!is_ready && !s_no_conn_active && !s_loading) {
-      request_file("FRAME022.BIN");
-      if (s_loading) {
-        s_no_conn_active = true;
-        led_sm_set_blink(200);
-      }
-    } else if (is_ready && s_no_conn_active && !s_loading) {
-      s_no_conn_active = false;
-      led_sm_reset();
-      request_file("FRAME003.BIN");
-      led_sm_set_rot(100);
-    }
-  }
-
   if (network_sm_mqtt_message_available()) {
     char topic[16], payload[16];
     network_sm_mqtt_get_message(topic, payload);
     handle_payload(payload);
   }
 
-#endif
+  /* Random frame rotation — cancelled by any incoming command. */
+  if (s_random_armed && !s_loading
+      && (uint32_t)(millis() - s_random_ts) >= RANDOM_INTERVAL_MS) {
+    uint8_t n;
+    do { n = (uint8_t)random(1, FRAME_COUNT + 1); } while (n == RANDOM_SKIP_FRAME);
+    char filename[] = "FRAME000.BIN";
+    filename[5] = '0' + (n / 100) % 10;
+    filename[6] = '0' + (n / 10)  % 10;
+    filename[7] = '0' + (n        % 10);
+    request_file(filename);
+    s_random_ts = millis();
+  }
 
   status_led_run();
 
@@ -204,10 +201,6 @@ void loop() {
     s_loading = false;
   }
 
-#ifdef UART_INPUT
-  led_sm_run();
-#else
   if (!network_sm_rx_in_progress()) led_sm_run();
-#endif
   if (led_sm_done()) led_sm_reset();
 }
