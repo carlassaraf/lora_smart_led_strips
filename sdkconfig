@@ -3385,7 +3385,9 @@ CONFIG_CELLULAR_MQTT_URI="mqtt://broker.hivemq.com"
 # default:
 CONFIG_CELLULAR_MQTT_CLIENT_ID="columna-master"
 # default:
-CONFIG_CELLULAR_MQTT_TOPIC="columna/led"
+CONFIG_CELLULAR_MQTT_SUB_TOPIC="columna/led"
+# default:
+CONFIG_CELLULAR_MQTT_PUB_TOPIC="columna/ack"
 # default:
 CONFIG_CELLULAR_MQTT_USERNAME=""
 # default:

@@ -16,11 +16,17 @@ config CELLULAR_MQTT_CLIENT_ID
     help
       The client ID to use when connecting to the MQTT broker.
 
-config CELLULAR_MQTT_TOPIC
+config CELLULAR_MQTT_SUB_TOPIC
     string "MQTT Topic"
     default "columna/led"
     help
       The topic to subscribe to when connecting to the MQTT broker.
+
+config CELLULAR_MQTT_PUB_TOPIC
+    string "MQTT Publish Topic"
+    default "columna/ack"
+    help
+      The topic to publish to when connecting to the MQTT broker.
 
 config CELLULAR_MQTT_USERNAME
     string "MQTT Username"

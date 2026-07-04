@@ -5,15 +5,46 @@
 
 #include "cellular.h"
 
+static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
+
 void app_main(void)
 {
   const cellular_config_t config = {
     .apn        = CONFIG_CELLULAR_APN,
     .mqtt_uri   = CONFIG_CELLULAR_MQTT_URI,
     .client_id  = CONFIG_CELLULAR_MQTT_CLIENT_ID,
-    .topic      = CONFIG_CELLULAR_MQTT_TOPIC,
+    .sub_topic  = CONFIG_CELLULAR_MQTT_SUB_TOPIC,
+    .pub_topic  = CONFIG_CELLULAR_MQTT_PUB_TOPIC,
     .username   = CONFIG_CELLULAR_MQTT_USERNAME,
     .password   = CONFIG_CELLULAR_MQTT_PASSWORD,
   };
   cellular_init(&config);
+  esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
+}
+
+/**
+ * @brief Handle events posted by the cellular component.
+ * @param arg Unused (esp_event signature).
+ * @param base Unused (esp_event signature).
+ * @param id The event ID (esp_event signature).
+ * @param event_data The event data (esp_event signature).
+ * @note This handler runs on the default esp_event loop task, so it must not block for long periods of time. 
+ * It is safe to call cellular_mqtt_publish() from this handler
+ */
+static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data)
+{
+  switch (id) {
+    case CELLULAR_EVENT_READY:
+        break;
+    case CELLULAR_EVENT_LOST:
+        break;
+    case CELLULAR_EVENT_MQTT_DATA: {
+        cellular_mqtt_data_t *msg = (cellular_mqtt_data_t *)event_data;
+        ESP_LOGI("CELLULAR", "MQTT message received on topic %s: %s", msg->topic, msg->payload);
+        cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, msg->payload, 0, false);
+        break;
+    }
+    case CELLULAR_EVENT_ERROR:
+        break;
+  }
 }
