@@ -39,6 +39,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 
 #if CONFIG_CELLULAR_HAS_RESET_GPIO
 #include "driver/gpio.h"
@@ -67,13 +68,18 @@ typedef enum {
     SV_TEARDOWN,   /**< Tear down MQTT/PPP after a failure; decide retry vs. modem reset. */
 } sv_state_t;
 
-static cellular_config_t     s_config;
-static EventGroupHandle_t    s_events;
-static esp_netif_t          *s_netif;
-static esp_modem_dce_t       *s_dce;
+static cellular_config_t        s_config;
+static EventGroupHandle_t       s_events;
+static esp_netif_t              *s_netif;
+static esp_modem_dce_t          *s_dce;
 static esp_mqtt_client_handle_t s_mqtt;
-static uint8_t                s_failures     = 0;
-static uint8_t                s_reset_cycles = 0;
+/** Guards s_mqtt's whole lifecycle (create in start_mqtt(), destroy in
+ *  stop_mqtt(), both on supervisor_task) against concurrent use from
+ *  cellular_mqtt_publish(), which may be called from any other task — see
+ *  docs/state_machine.md §7. */
+static SemaphoreHandle_t        s_mqtt_lock;
+static uint8_t                  s_failures     = 0;
+static uint8_t                  s_reset_cycles = 0;
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
@@ -121,8 +127,8 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "MQTT connected, subscribing to %s", s_config.topic);
-        esp_mqtt_client_subscribe(event->client, s_config.topic, 0);
+        ESP_LOGI(TAG, "MQTT connected, subscribing to %s", s_config.sub_topic);
+        esp_mqtt_client_subscribe(event->client, s_config.sub_topic, 0);
         break;
     case MQTT_EVENT_SUBSCRIBED:
         mark_connected();
@@ -150,7 +156,9 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
 
 /**
  * @brief Create and start the esp-mqtt client for the current s_config.
- * @note Called from supervisor_task() when entering ::SV_MQTT.
+ * @note Called from supervisor_task() when entering ::SV_MQTT. Only this
+ *       function and stop_mqtt() ever assign s_mqtt, both under s_mqtt_lock,
+ *       so cellular_mqtt_publish() never sees a partially-constructed client.
  * @return ESP_OK if the client was created and its connect attempt started
  *         (does not mean connected yet — that's MQTT_EVENT_CONNECTED, async).
  */
@@ -160,21 +168,37 @@ static esp_err_t start_mqtt(void) {
     cfg.credentials.client_id = s_config.client_id;
     if (s_config.username[0] != '\0') {
         cfg.credentials.username                    = s_config.username;
-        cfg.credentials.authentication.password      = s_config.password;
+        cfg.credentials.authentication.password     = s_config.password;
     }
-    s_mqtt = esp_mqtt_client_init(&cfg);
-    if (!s_mqtt) return ESP_FAIL;
-    esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
-    return esp_mqtt_client_start(s_mqtt);
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&cfg);
+    if (!client) return ESP_FAIL;
+    esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_err_t err = esp_mqtt_client_start(client);
+    if (err != ESP_OK) {
+        esp_mqtt_client_destroy(client);
+        return err;
+    }
+    xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
+    s_mqtt = client;
+    xSemaphoreGive(s_mqtt_lock);
+    return ESP_OK;
 }
 
-/** @brief Stop and destroy the esp-mqtt client, if one exists. Called from supervisor_task() in ::SV_TEARDOWN. */
+/**
+ * @brief Stop and destroy the esp-mqtt client, if one exists.
+ * @note Called from supervisor_task() in ::SV_TEARDOWN. Holds s_mqtt_lock for
+ *       the whole stop+destroy, so a cellular_mqtt_publish() call from
+ *       another task either completes first (publish holds the lock too) or
+ *       sees ESP_ERR_INVALID_STATE afterwards — never a dangling handle.
+ */
 static void stop_mqtt(void) {
+    xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
     if (s_mqtt) {
         esp_mqtt_client_stop(s_mqtt);
         esp_mqtt_client_destroy(s_mqtt);
         s_mqtt = NULL;
     }
+    xSemaphoreGive(s_mqtt_lock);
 }
 
 /**
@@ -338,6 +362,9 @@ esp_err_t cellular_init(const cellular_config_t *config) {
     s_events = xEventGroupCreate();
     if (!s_events) return ESP_ERR_NO_MEM;
 
+    s_mqtt_lock = xSemaphoreCreateMutex();
+    if (!s_mqtt_lock) return ESP_ERR_NO_MEM;
+
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, ip_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, ppp_status_event_handler, NULL));
 
@@ -352,4 +379,17 @@ esp_err_t cellular_init(const cellular_config_t *config) {
 
     BaseType_t ok = xTaskCreate(supervisor_task, "cellular_sv", 4096, NULL, 5, NULL);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos, bool retain) {
+    if (!topic || !payload) return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
+    if (s_mqtt) {
+        int msg_id = esp_mqtt_client_publish(s_mqtt, topic, payload, 0, qos, retain ? 1 : 0);
+        err = (msg_id >= 0) ? ESP_OK : ESP_FAIL;
+    }
+    xSemaphoreGive(s_mqtt_lock);
+    return err;
 }

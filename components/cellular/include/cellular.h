@@ -23,6 +23,7 @@
 #ifndef CELLULAR_H
 #define CELLULAR_H
 
+#include <stdbool.h>
 #include "esp_err.h"
 #include "esp_event.h"
 
@@ -35,7 +36,8 @@ typedef struct {
     char apn[32];       /**< Mobile network APN, e.g. "datos.personal.com". */
     char mqtt_uri[64];  /**< Broker URI, e.g. "mqtt://broker.hivemq.com:1883". */
     char client_id[32]; /**< MQTT client identifier. */
-    char topic[32];     /**< MQTT topic to subscribe to. */
+    char sub_topic[32]; /**< MQTT topic to subscribe to. */
+    char pub_topic[32]; /**< MQTT topic to publish to. */
     char username[32];  /**< MQTT username; leave empty ("") for no auth. */
     char password[32];  /**< MQTT password; ignored if username is empty. */
 } cellular_config_t;
@@ -91,6 +93,27 @@ typedef struct {
  *  - Any other esp_netif_init()/esp_event_loop_create_default() error.
  */
 esp_err_t cellular_init(const cellular_config_t *config);
+
+/**
+ * @brief Publish a message on the current MQTT connection.
+ *
+ * Thread-safe: may be called from any task, including from your
+ * ::CELLULAR_EVENT handler (which runs on the default event-loop task) —
+ * internally serialized against the supervisor tearing the MQTT client down
+ * mid-publish. See docs/state_machine.md §7 for why that guard exists.
+ *
+ * @param topic   Destination topic, e.g. CONFIG_CELLULAR_MQTT_PUB_TOPIC.
+ * @param payload NUL-terminated payload to publish.
+ * @param qos     MQTT QoS level (0, 1, or 2).
+ * @param retain  Set the broker retain flag.
+ * @return
+ *  - ESP_OK on success (message hosted with esp-mqtt; not a delivery guarantee).
+ *  - ESP_ERR_INVALID_ARG if @p topic or @p payload is NULL.
+ *  - ESP_ERR_INVALID_STATE if there is no active MQTT connection right now
+ *    (e.g. called before ::CELLULAR_EVENT_READY or during a reconnect).
+ *  - ESP_FAIL if esp-mqtt rejected the publish.
+ */
+esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos, bool retain);
 
 #ifdef __cplusplus
 }
