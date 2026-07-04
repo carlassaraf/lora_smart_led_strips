@@ -1,0 +1,60 @@
+menu "Cellular Modem (A76XX)"
+
+    config CELLULAR_UART_TX_PIN
+        int "UART TX pin (ESP32 -> modem RX)"
+        default 18
+        help
+            Must match the actual wiring on the target PCB.
+
+    config CELLULAR_UART_RX_PIN
+        int "UART RX pin (ESP32 <- modem TX)"
+        default 19
+        help
+            Must match the actual wiring on the target PCB.
+
+    config CELLULAR_UART_FLOW_CONTROL
+        bool "Enable UART hardware flow control (RTS/CTS)"
+        default n
+
+    config CELLULAR_UART_RTS_PIN
+        int "UART RTS pin"
+        depends on CELLULAR_UART_FLOW_CONTROL
+        default 27
+
+    config CELLULAR_UART_CTS_PIN
+        int "UART CTS pin"
+        depends on CELLULAR_UART_FLOW_CONTROL
+        default 23
+
+    config CELLULAR_UART_BAUD
+        int "UART baud rate to the modem"
+        default 115200
+
+    config CELLULAR_CONNECT_TIMEOUT_MS
+        int "PPP connect timeout (ms)"
+        default 60000
+        help
+            Maximum time to wait for IP_EVENT_PPP_GOT_IP after switching the
+            modem to data mode before treating the attempt as failed.
+
+    config CELLULAR_RECONNECT_MAX_ATTEMPTS
+        int "Consecutive connect failures before a modem reset"
+        default 3
+
+    config CELLULAR_MAX_RESET_CYCLES
+        int "Consecutive modem-reset cycles before reporting CELLULAR_EVENT_ERROR"
+        default 5
+
+    config CELLULAR_HAS_RESET_GPIO
+        bool "Modem has a hardware reset/PWRKEY pin wired to the ESP32"
+        default n
+        help
+            In addition to the AT+CRESET software reset (always attempted
+            first), pulse this GPIO low as a hardware fallback.
+
+    config CELLULAR_RESET_GPIO_NUM
+        int "Modem reset GPIO number"
+        depends on CELLULAR_HAS_RESET_GPIO
+        default 4
+
+endmenu
