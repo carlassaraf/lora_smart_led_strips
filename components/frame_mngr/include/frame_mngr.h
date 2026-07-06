@@ -17,7 +17,7 @@ typedef struct {
   void *payload;                /**< Payload associated with the command */
 } frame_cmd_t;
 
-/** @brief Initialize the frame manager and storage */
+/** @brief Initialize the frame manager, frame storage, and LED strips. */
 void frame_mngr_init(void);
 
 /**
@@ -26,3 +26,24 @@ void frame_mngr_init(void);
  * @param payload The payload associated with the command.
  */
 void frame_mngr_cmd_dispatch(const char *cmd, const char *payload);
+
+/**
+ * @brief Notify the frame manager that the cellular/MQTT link just became
+ *        ready. Applies the connected default (frame 3, 100ms rotation, no
+ *        blink, full brightness); any FRM/BRI/BLK/ROT command received
+ *        afterwards overrides its own field on top of that.
+ * @note Queued to frame_mngr_task, safe to call from any task (e.g. a
+ *       CELLULAR_EVENT_READY handler on the event-loop task).
+ */
+void frame_mngr_set_link_up(void);
+
+/**
+ * @brief Notify the frame manager that the cellular/MQTT link was lost (or
+ *        never established yet). Applies the disconnected default (solid
+ *        yellow, 200ms blink, no rotation); after 60s in this state with no
+ *        frame_mngr_set_link_up() call, the strips switch to rotating
+ *        through random frames every 60s instead.
+ * @note Queued to frame_mngr_task, safe to call from any task (e.g. a
+ *       CELLULAR_EVENT_LOST handler on the event-loop task).
+ */
+void frame_mngr_set_link_down(void);
