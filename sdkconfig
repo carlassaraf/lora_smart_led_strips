@@ -3401,6 +3401,19 @@ CONFIG_CELLULAR_MAX_RESET_CYCLES=5
 # end of Cellular Modem (A76XX)
 
 #
+# RGB LED Strips
+#
+# default:
+CONFIG_RGB_STRIP_LED_COUNT=100
+# default:
+CONFIG_RGB_STRIP_GPIO_0=25
+# default:
+CONFIG_RGB_STRIP_GPIO_1=26
+# default:
+CONFIG_RGB_STRIP_GPIO_2=27
+# end of RGB LED Strips
+
+#
 # esp-modem
 #
 # default:
