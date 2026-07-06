@@ -37,8 +37,10 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
 {
   switch (id) {
     case CELLULAR_EVENT_READY:
+      frame_mngr_set_link_up();
       break;
     case CELLULAR_EVENT_LOST:
+      frame_mngr_set_link_down();
       break;
     case CELLULAR_EVENT_MQTT_DATA: {
       cellular_mqtt_data_t *msg = (cellular_mqtt_data_t *)event_data;
