@@ -1,0 +1,54 @@
+/**
+ * @file rgb_strip.h
+ * @brief Drives 3 addressable RGB LED strips (GPIO25/26/27 by default) over
+ *        RMT, in lock-step: one call pushes the same pixel buffer to all
+ *        three strips.
+ *
+ * WS2811-family strips at 800kHz share the WS2812 bit timing, so this uses
+ * the same RMT bytes-encoder waveform as ESP-IDF's own led_strip example
+ * (see led_strip_encoder.h) — no external managed component required.
+ */
+
+#ifndef RGB_STRIP_H
+#define RGB_STRIP_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+#include "sdkconfig.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** @brief Number of strips driven (one per configured GPIO). */
+#define RGB_STRIP_COUNT 3
+
+/** @brief LEDs per physical strip. Must match FRAME_PARTITION_FRAME_SIZE / 3. */
+#define RGB_STRIP_LED_COUNT CONFIG_RGB_STRIP_LED_COUNT
+
+/** @brief Bytes per strip buffer (3 bytes/LED). */
+#define RGB_STRIP_BYTES_PER_STRIP (RGB_STRIP_LED_COUNT * 3)
+
+/**
+ * @brief Create the RMT channel + encoder for each configured GPIO and enable them.
+ * @return ESP_OK on success, or the first RMT error encountered.
+ */
+esp_err_t rgb_strip_init(void);
+
+/**
+ * @brief Push one pixel buffer, mirrored identically to all ::RGB_STRIP_COUNT strips.
+ *
+ * @param pixels Buffer already in the exact per-LED byte order the strips
+ *               expect on the wire — this function does no channel
+ *               reordering, it just shifts the bytes out.
+ * @param len    Must equal ::RGB_STRIP_BYTES_PER_STRIP.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG, or an rmt_transmit()/rmt_tx_wait_all_done() error.
+ */
+esp_err_t rgb_strip_show(const uint8_t *pixels, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // RGB_STRIP_H
