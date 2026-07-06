@@ -280,6 +280,19 @@ static void supervisor_task(void *arg) {
 
         case SV_CONNECT: {
             xEventGroupClearBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP);
+
+            /* Only queryable in COMMAND mode (the UART only speaks AT here,
+             * not once set_mode(DATA) switches it to carrying PPP frames) --
+             * logged to help diagnose carrier-side connectivity issues, e.g.
+             * a registered-but-no-data-service SIM/APN. */
+            int rssi = 0, ber = 0, reg_state = -1;
+            if (esp_modem_get_signal_quality(s_dce, &rssi, &ber) == ESP_OK) {
+                ESP_LOGI(TAG, "Signal quality: rssi=%d ber=%d", rssi, ber);
+            }
+            if (esp_modem_get_network_registration_state(s_dce, &reg_state) == ESP_OK) {
+                ESP_LOGI(TAG, "Network registration state: %d", reg_state);
+            }
+
             if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_DATA) != ESP_OK) {
                 ESP_LOGE(TAG, "set_mode(DATA) failed");
                 state = SV_TEARDOWN;
