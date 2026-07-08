@@ -41,6 +41,18 @@ menu "Cellular Modem (A76XX)"
         int "Consecutive connect failures before a modem reset"
         default 3
 
+    config CELLULAR_LOST_EVENT_THRESHOLD
+        int "Consecutive connect failures before posting CELLULAR_EVENT_LOST"
+        default 2
+        help
+            A single dropped connection is often a transient blip that
+            reconnects within a few seconds; posting CELLULAR_EVENT_LOST
+            (and whatever "we're offline" indicator the app drives off it)
+            on the very first one is noisy. This many consecutive failed
+            reconnect attempts must accumulate first. Independent of
+            CELLULAR_RECONNECT_MAX_ATTEMPTS, which governs the modem reset,
+            not this event.
+
     config CELLULAR_MAX_RESET_CYCLES
         int "Consecutive modem-reset cycles before reporting CELLULAR_EVENT_ERROR"
         default 5
