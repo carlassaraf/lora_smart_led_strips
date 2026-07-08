@@ -16,25 +16,16 @@ static const char *TAG = "frame_mngr";
 _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
                "frame_partition frame size must match the rgb_strip pixel buffer size");
 
-/** @name Link-state defaults / timing
+/** @name Loop / indicator defaults / timing
  * @{
  */
-#define LINK_DOWN_BLINK_MS            200U    /**< Disconnected: yellow, blinking every 200ms. */
-#define LINK_DOWN_TIMEOUT_MS          60000U  /**< How long to stay on the plain blink before falling back to the random-frame loop. */
-#define LINK_DOWN_IDLE_ROTATE_MS      100U    /**< Rotation speed once the random-frame loop kicks in. */
-#define LINK_DOWN_IDLE_SWITCH_MS      60000U  /**< How often the random-frame loop picks a new frame. */
-#define LINK_DOWN_IDLE_EXCLUDE_FRAME  21U     /**< Never picked by the random-frame loop. */
-#define LINK_UP_DEFAULT_FRAME         3U      /**< Connected default frame number. */
-#define LINK_UP_DEFAULT_ROTATE_MS     100U    /**< Connected default rotation speed. */
-#define RENDER_TICK_MS                100U    /**< Cadence of the render/timer step below. */
+#define INDICATOR_BLINK_MS      200U    /**< Disconnected-indicator overlay: yellow, blinking every 200ms. */
+#define LOOP_ROTATE_MS          100U    /**< Rotation speed applied whenever the loop (re)starts. */
+#define LOOP_SWITCH_MS          60000U  /**< How often the loop picks a new random frame. */
+#define LOOP_EXCLUDE_FRAME      21U     /**< Never picked by the loop. */
+#define LOOP_DEFAULT_BRIGHTNESS 70U     /**< Brightness applied whenever the loop (re)starts. */
+#define RENDER_TICK_MS          100U    /**< Cadence of the render/timer step below. */
 /** @} */
-
-/** @brief Top-level connectivity state driving the disconnected/connected defaults. */
-typedef enum {
-  LINK_STATE_DOWN,      /**< Disconnected, showing the plain yellow blink. */
-  LINK_STATE_DOWN_IDLE, /**< Disconnected for >= LINK_DOWN_TIMEOUT_MS, rotating through random frames. */
-  LINK_STATE_UP,         /**< Connected. */
-} link_state_t;
 
 // Current frame structure -- base pattern + blink/brightness/rotation settings.
 // Only ever touched from frame_mngr_task, so it needs no lock.
@@ -42,13 +33,27 @@ static frame_t s_current_frame = {0};
 // Dispatch command queue
 static QueueHandle_t s_cmd_queue = NULL;
 
-static link_state_t s_link_state       = LINK_STATE_DOWN;
-static int64_t       s_link_change_us   = 0; /**< When we entered s_link_state (DOWN/UP), or DOWN->DOWN_IDLE. */
-static int64_t       s_frame_switch_us  = 0; /**< Last random-frame switch, DOWN_IDLE only. */
+/** Background random-frame loop: enabled by default, paused by any FRM/BRI/BLK/ROT
+ *  command, resumed by "AUT" or a reboot. Runs regardless of link connectivity. */
+static bool          s_loop_enabled      = true;
+static int64_t       s_frame_switch_us   = 0; /**< Last loop frame switch. */
+
+// s_current_frame's own blink/rotate phase -- driven by BLK/ROT commands, or by
+// the loop's defaults whenever it (re)starts. Kept ticking even while the
+// disconnected-indicator overlay below is what's actually being shown.
 static int64_t       s_blink_toggle_us  = 0;
 static bool          s_blink_on         = true;
 static int64_t       s_rotate_tick_us   = 0;
 static uint16_t      s_rotate_offset    = 0; /**< In LEDs, 0..RGB_STRIP_LED_COUNT-1. */
+
+/** Disconnected-indicator overlay: a pure render-time substitution (solid yellow
+ *  blink) that replaces whatever s_current_frame/loop/pause state would otherwise
+ *  show, without touching any of it -- so lifting the overlay reveals exactly
+ *  what was already running underneath. Set by DIS, cleared by CON. */
+static bool          s_link_lost_indicator = true;
+static bool          s_indicator_blink_on    = true;
+static int64_t       s_indicator_toggle_us   = 0;
+
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 
 // Frame manager task prototype
@@ -58,11 +63,15 @@ static void handle_frame_cmd(const char *payload);
 static void handle_brightness_cmd(const char *payload);
 static void handle_blink_cmd(const char *payload);
 static void handle_rotate_cmd(const char *payload);
+static void handle_resume_cmd(const char *payload);
 static void handle_link_up_cmd(const char *payload);
 static void handle_link_down_cmd(const char *payload);
-// Render/link-state helpers
+// Render/loop helpers
 static void render_tick(void);
+static void enter_loop_mode(void);
 static void reset_render_phase(void);
+static void reset_rotation_phase(void);
+static void reset_indicator_phase(void);
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b);
 static uint16_t pick_random_frame(void);
 static void load_frame_or_warn(uint16_t frame_num);
@@ -77,6 +86,7 @@ static const struct {
   {"BRI", handle_brightness_cmd},
   {"BLK", handle_blink_cmd},
   {"ROT", handle_rotate_cmd},
+  {"AUT", handle_resume_cmd},
   {"CON", handle_link_up_cmd},
   {"DIS", handle_link_down_cmd},
 };
@@ -111,8 +121,12 @@ void frame_mngr_set_link_down(void) {
 }
 
 static void frame_mngr_task(void *arg) {
-  // Establish the disconnected default before the very first render tick.
-  handle_link_down_cmd(NULL);
+  // Boot default: presumed disconnected until the first CON, loop primed and
+  // running in the background so it's already showing something sensible the
+  // moment the indicator overlay lifts.
+  s_link_lost_indicator = true;
+  reset_indicator_phase();
+  enter_loop_mode();
 
   while (1) {
     frame_cmd_t cmd_data;
@@ -140,6 +154,8 @@ static void handle_frame_cmd(const char *payload) {
   int frame_num = atoi(payload);
   if (frame_num > 0 && frame_num <= frame_partition_frame_count()) {
     load_frame_or_warn((uint16_t)frame_num);
+    reset_rotation_phase();
+    s_loop_enabled = false;
   } else {
     ESP_LOGW(TAG, "Invalid frame number: %d", frame_num);
   }
@@ -150,6 +166,7 @@ static void handle_brightness_cmd(const char *payload) {
   if (val < 0) val = 0;
   if (val > 100) val = 100;
   s_current_frame.frame_brightness = (uint32_t)val;
+  s_loop_enabled = false;
 }
 
 static void handle_blink_cmd(const char *payload) {
@@ -158,45 +175,62 @@ static void handle_blink_cmd(const char *payload) {
   s_current_frame.frame_blink_ms = (uint32_t)val;
   s_blink_on = true;
   s_blink_toggle_us = now_us();
+  s_loop_enabled = false;
 }
 
 static void handle_rotate_cmd(const char *payload) {
   int val = atoi(payload);
   if (val < 0) val = 0;
   s_current_frame.frame_rot_speed_ms = (uint32_t)val;
-  s_rotate_tick_us = now_us();
+  reset_rotation_phase();
+  s_loop_enabled = false;
 }
 
-/** @brief Applies the connected default: frame 3, 100ms rotation, no blink, 70% brightness. */
+/** @brief Resumes the background loop immediately (does not wait for the next 60s tick). */
+static void handle_resume_cmd(const char *payload) {
+  (void)payload;
+  enter_loop_mode();
+}
+
+/** @brief Clears the disconnected-indicator overlay; does not touch the loop/pause state. */
 static void handle_link_up_cmd(const char *payload) {
   (void)payload;
-  s_link_state = LINK_STATE_UP;
-  s_link_change_us = now_us();
-  load_frame_or_warn(LINK_UP_DEFAULT_FRAME);
-  s_current_frame.frame_blink_ms     = 0;
-  s_current_frame.frame_rot_speed_ms = LINK_UP_DEFAULT_ROTATE_MS;
-  s_current_frame.frame_brightness   = 70;
-  reset_render_phase();
+  s_link_lost_indicator = false;
 }
 
-/** @brief Applies the disconnected default: solid yellow, 200ms blink, no rotation. */
+/** @brief Raises the disconnected-indicator overlay; does not touch the loop/pause state. */
 static void handle_link_down_cmd(const char *payload) {
   (void)payload;
-  s_link_state = LINK_STATE_DOWN;
-  s_link_change_us = now_us();
-  s_current_frame.frame_num = 22; // hardcoded pattern, not read from partition -- 22 matches the old firmware's solid-yellow frame number
-  fill_solid(s_current_frame.frame_data, 255, 255, 0); // yellow
-  s_current_frame.frame_blink_ms     = LINK_DOWN_BLINK_MS;
-  s_current_frame.frame_rot_speed_ms = 0;
-  s_current_frame.frame_brightness   = 70;
+  s_link_lost_indicator = true;
+  reset_indicator_phase();
+}
+
+/** @brief (Re)starts the background loop: random frame, 100ms rotation, no blink, 70% brightness. */
+static void enter_loop_mode(void) {
+  load_frame_or_warn(pick_random_frame());
+  s_current_frame.frame_blink_ms     = 0;
+  s_current_frame.frame_rot_speed_ms = LOOP_ROTATE_MS;
+  s_current_frame.frame_brightness   = LOOP_DEFAULT_BRIGHTNESS;
+  s_frame_switch_us = now_us();
+  s_loop_enabled = true;
   reset_render_phase();
 }
 
 static void reset_render_phase(void) {
   s_blink_on        = true;
   s_blink_toggle_us = now_us();
-  s_rotate_offset   = 0;
-  s_rotate_tick_us  = now_us();
+  reset_rotation_phase();
+}
+
+/** @brief Zeroes the rotation offset/timer so a new frame or a new ROT value starts unshifted. */
+static void reset_rotation_phase(void) {
+  s_rotate_offset  = 0;
+  s_rotate_tick_us = now_us();
+}
+
+static void reset_indicator_phase(void) {
+  s_indicator_blink_on  = true;
+  s_indicator_toggle_us = now_us();
 }
 
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b) {
@@ -215,7 +249,7 @@ static void load_frame_or_warn(uint16_t frame_num) {
   }
 }
 
-/** @brief Picks a random 1-indexed frame from the partition, excluding LINK_DOWN_IDLE_EXCLUDE_FRAME. */
+/** @brief Picks a random 1-indexed frame from the partition, excluding LOOP_EXCLUDE_FRAME. */
 static uint16_t pick_random_frame(void) {
   uint16_t cap = frame_partition_frame_count();
   if (cap == 0) return 0;
@@ -223,34 +257,27 @@ static uint16_t pick_random_frame(void) {
   uint16_t f;
   do {
     f = (uint16_t)(esp_random() % cap) + 1;
-  } while (f == LINK_DOWN_IDLE_EXCLUDE_FRAME);
+  } while (f == LOOP_EXCLUDE_FRAME);
   return f;
 }
 
 /**
- * @brief Advances the blink/rotation/link-timeout timers and pushes the
+ * @brief Advances the loop/blink/rotation/indicator timers and pushes the
  *        resulting frame out to the LED strips. Called once per
  *        frame_mngr_task loop iteration (every RENDER_TICK_MS).
  */
 static void render_tick(void) {
   int64_t t = now_us();
 
-  // Link-state timeouts: disconnected -> disconnected random-frame loop.
-  if (s_link_state == LINK_STATE_DOWN &&
-      (t - s_link_change_us) >= (int64_t)LINK_DOWN_TIMEOUT_MS * 1000) {
-    s_link_state = LINK_STATE_DOWN_IDLE;
-    load_frame_or_warn(pick_random_frame());
-    s_current_frame.frame_blink_ms     = 0;
-    s_current_frame.frame_rot_speed_ms = LINK_DOWN_IDLE_ROTATE_MS;
-    s_frame_switch_us = t;
-    reset_render_phase();
-  } else if (s_link_state == LINK_STATE_DOWN_IDLE &&
-             (t - s_frame_switch_us) >= (int64_t)LINK_DOWN_IDLE_SWITCH_MS * 1000) {
+  // Background loop: pick a new random frame every LOOP_SWITCH_MS, regardless
+  // of link connectivity -- it keeps running even while masked by the
+  // disconnected-indicator overlay below.
+  if (s_loop_enabled && (t - s_frame_switch_us) >= (int64_t)LOOP_SWITCH_MS * 1000) {
     load_frame_or_warn(pick_random_frame());
     s_frame_switch_us = t;
   }
 
-  // Blink.
+  // Current frame's own blink (BLK-driven, or 0 while the loop is active).
   if (s_current_frame.frame_blink_ms == 0) {
     s_blink_on = true;
   } else if ((t - s_blink_toggle_us) >= (int64_t)s_current_frame.frame_blink_ms * 1000) {
@@ -258,15 +285,31 @@ static void render_tick(void) {
     s_blink_toggle_us = t;
   }
 
-  // Rotation (marquee shift of the pixel buffer).
+  // Current frame's own rotation (marquee shift of the pixel buffer).
   if (s_current_frame.frame_rot_speed_ms > 0 &&
       (t - s_rotate_tick_us) >= (int64_t)s_current_frame.frame_rot_speed_ms * 1000) {
     s_rotate_offset = (uint16_t)((s_rotate_offset + 1) % RGB_STRIP_LED_COUNT);
     s_rotate_tick_us = t;
   }
 
-  // Compose: rotate + brightness, gated off entirely during a blink's "off" phase.
-  if (!s_blink_on) {
+  // Disconnected-indicator's own blink, independent of the current frame's.
+  if (s_link_lost_indicator &&
+      (t - s_indicator_toggle_us) >= (int64_t)INDICATOR_BLINK_MS * 1000) {
+    s_indicator_blink_on = !s_indicator_blink_on;
+    s_indicator_toggle_us = t;
+  }
+
+  // Compose: the indicator overlay wins outright when raised (full-intensity
+  // yellow blink, ignoring brightness/rotate/blink settings underneath);
+  // otherwise render the current frame with rotate + brightness, gated off
+  // entirely during a blink's "off" phase.
+  if (s_link_lost_indicator) {
+    if (s_indicator_blink_on) {
+      fill_solid(s_render_buf, 255, 255, 0);
+    } else {
+      memset(s_render_buf, 0, sizeof(s_render_buf));
+    }
+  } else if (!s_blink_on) {
     memset(s_render_buf, 0, sizeof(s_render_buf));
   } else {
     uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
