@@ -1,0 +1,18 @@
+menu "Frame Partition"
+
+    config FRAME_PARTITION_INITIAL_FRAME_COUNT
+        int "Initial provisioned frame count (seeds NVS on first boot)"
+        default 22
+        help
+            Number of frames considered valid/provisioned out of the
+            "frames" partition's total capacity. Used to seed persistent
+            storage (NVS) the very first time the device boots with no
+            stored count yet -- matches how many frames
+            tools/build_frames_blob.py currently provisions.
+
+            Once a count is stored in NVS this value is never consulted
+            again; frame_partition_write() keeps it up to date automatically
+            from then on (see frame_partition.h), or call
+            frame_partition_set_frame_count() directly.
+
+endmenu

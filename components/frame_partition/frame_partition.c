@@ -9,6 +9,9 @@
 #include "frame_partition.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -17,11 +20,27 @@ static const char *TAG = "frame_partition";
 /** NOR flash erase granularity; esp_partition_erase_range() requires this alignment. */
 #define SECTOR_SIZE 4096U
 
+/** NVS namespace/key persisting the provisioned frame count across reboots. */
+#define NVS_NAMESPACE "frame_part"
+#define NVS_KEY_COUNT "count"
+
 static const esp_partition_t *s_partition;
 /** Serializes frame_partition_read()/frame_partition_write() against each other —
  *  a write erases a sector (all bits -> 1) before rewriting it, so a read
- *  landing in that window would see garbage without this lock. */
+ *  landing in that window would see garbage without this lock. Also guards
+ *  s_frame_count, kept in step with the NVS-persisted value. */
 static SemaphoreHandle_t s_lock;
+static uint16_t s_frame_count;
+
+static esp_err_t persist_frame_count(uint16_t count) {
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u16(handle, NVS_KEY_COUNT, count);
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
 
 esp_err_t frame_partition_init(void) {
     s_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "frames");
@@ -31,9 +50,50 @@ esp_err_t frame_partition_init(void) {
     }
     s_lock = xSemaphoreCreateMutex();
     if (!s_lock) return ESP_ERR_NO_MEM;
-    ESP_LOGI(TAG, "\"frames\" partition: %u bytes, capacity %u frames",
-             (unsigned)s_partition->size, (unsigned)frame_partition_capacity());
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    nvs_handle_t handle;
+    esp_err_t open_err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (open_err == ESP_OK) {
+        esp_err_t get_err = nvs_get_u16(handle, NVS_KEY_COUNT, &s_frame_count);
+        nvs_close(handle);
+        if (get_err == ESP_ERR_NVS_NOT_FOUND) {
+            uint16_t cap = frame_partition_capacity();
+            uint16_t initial = CONFIG_FRAME_PARTITION_INITIAL_FRAME_COUNT;
+            s_frame_count = initial > cap ? cap : initial;
+            persist_frame_count(s_frame_count);
+            ESP_LOGI(TAG, "No frame count stored yet, seeding %u from Kconfig default", (unsigned)s_frame_count);
+        } else if (get_err != ESP_OK) {
+            ESP_LOGE(TAG, "nvs_get_u16(count) failed: %s", esp_err_to_name(get_err));
+        }
+    } else {
+        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(open_err));
+    }
+
+    ESP_LOGI(TAG, "\"frames\" partition: %u bytes, capacity %u frames, %u provisioned",
+             (unsigned)s_partition->size, (unsigned)frame_partition_capacity(), (unsigned)s_frame_count);
     return ESP_OK;
+}
+
+uint16_t frame_partition_frame_count(void) {
+    return s_frame_count;
+}
+
+esp_err_t frame_partition_set_frame_count(uint16_t count) {
+    if (!s_partition) return ESP_ERR_INVALID_STATE;
+    if (count > frame_partition_capacity()) return ESP_ERR_INVALID_ARG;
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_frame_count = count;
+    esp_err_t err = persist_frame_count(count);
+    xSemaphoreGive(s_lock);
+    return err;
 }
 
 uint16_t frame_partition_capacity(void) {
@@ -87,5 +147,9 @@ esp_err_t frame_partition_write(uint16_t frame_num, const uint8_t *data, size_t 
     xSemaphoreGive(s_lock);
 
     free(sector_buf);
+
+    if (err == ESP_OK && frame_num > s_frame_count) {
+        frame_partition_set_frame_count(frame_num);
+    }
     return err;
 }

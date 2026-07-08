@@ -138,7 +138,7 @@ static void frame_mngr_task(void *arg) {
  */
 static void handle_frame_cmd(const char *payload) {
   int frame_num = atoi(payload);
-  if (frame_num > 0 && frame_num <= frame_partition_capacity()) {
+  if (frame_num > 0 && frame_num <= frame_partition_frame_count()) {
     load_frame_or_warn((uint16_t)frame_num);
   } else {
     ESP_LOGW(TAG, "Invalid frame number: %d", frame_num);
@@ -217,7 +217,7 @@ static void load_frame_or_warn(uint16_t frame_num) {
 
 /** @brief Picks a random 1-indexed frame from the partition, excluding LINK_DOWN_IDLE_EXCLUDE_FRAME. */
 static uint16_t pick_random_frame(void) {
-  uint16_t cap = frame_partition_capacity();
+  uint16_t cap = frame_partition_frame_count();
   if (cap == 0) return 0;
   if (cap == 1) return 1;
   uint16_t f;

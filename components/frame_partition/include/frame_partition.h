@@ -43,6 +43,39 @@ esp_err_t frame_partition_init(void);
 uint16_t frame_partition_capacity(void);
 
 /**
+ * @brief Number of frames currently considered valid/provisioned, out of the
+ *        partition's total ::frame_partition_capacity().
+ *
+ * Persisted in NVS so it survives reboots; seeded from
+ * CONFIG_FRAME_PARTITION_INITIAL_FRAME_COUNT the first time the device boots
+ * with nothing stored yet. Callers that pick a frame to display without an
+ * explicit frame number (e.g. frame_mngr's disconnected random-rotation
+ * loop) should bound their pick with this, not frame_partition_capacity() --
+ * frames beyond this count have never been written and just read back
+ * whatever is left over in erased flash.
+ *
+ * @return 0 if frame_partition_init() hasn't been called successfully yet,
+ *         or if nothing has ever been provisioned.
+ */
+uint16_t frame_partition_frame_count(void);
+
+/**
+ * @brief Explicitly set the provisioned frame count and persist it to NVS.
+ *
+ * frame_partition_write() already bumps this automatically whenever it
+ * writes a frame number past the current count (the common case: frames are
+ * always provisioned contiguously starting at 1). Call this directly only
+ * when that assumption doesn't hold -- e.g. a future command that needs to
+ * shrink the count after frames are considered stale, or to set it in one
+ * shot after a bulk write.
+ *
+ * @param count New provisioned count, 0..frame_partition_capacity().
+ * @return ESP_OK, ESP_ERR_INVALID_STATE (not initialized), ESP_ERR_INVALID_ARG
+ *         (count > capacity), or an NVS error.
+ */
+esp_err_t frame_partition_set_frame_count(uint16_t count);
+
+/**
  * @brief Read one frame into a caller-owned RAM buffer.
  * @param frame_num 1-indexed frame number.
  * @param buf       Destination buffer, at least FRAME_PARTITION_FRAME_SIZE bytes.
