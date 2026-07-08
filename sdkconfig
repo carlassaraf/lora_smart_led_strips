@@ -3401,6 +3401,13 @@ CONFIG_CELLULAR_MAX_RESET_CYCLES=5
 # end of Cellular Modem (A76XX)
 
 #
+# Frame Partition
+#
+# default:
+CONFIG_FRAME_PARTITION_INITIAL_FRAME_COUNT=22
+# end of Frame Partition
+
+#
 # RGB LED Strips
 #
 # default:
