@@ -49,7 +49,7 @@ static int64_t       s_blink_toggle_us  = 0;
 static bool          s_blink_on         = true;
 static int64_t       s_rotate_tick_us   = 0;
 static uint16_t      s_rotate_offset    = 0; /**< In LEDs, 0..RGB_STRIP_LED_COUNT-1. */
-static uint8_t        s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
+static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 
 // Frame manager task prototype
 static void frame_mngr_task(void *arg);
@@ -167,7 +167,7 @@ static void handle_rotate_cmd(const char *payload) {
   s_rotate_tick_us = now_us();
 }
 
-/** @brief Applies the connected default: frame 3, 100ms rotation, no blink, full brightness. */
+/** @brief Applies the connected default: frame 3, 100ms rotation, no blink, 70% brightness. */
 static void handle_link_up_cmd(const char *payload) {
   (void)payload;
   s_link_state = LINK_STATE_UP;
@@ -175,7 +175,7 @@ static void handle_link_up_cmd(const char *payload) {
   load_frame_or_warn(LINK_UP_DEFAULT_FRAME);
   s_current_frame.frame_blink_ms     = 0;
   s_current_frame.frame_rot_speed_ms = LINK_UP_DEFAULT_ROTATE_MS;
-  s_current_frame.frame_brightness   = 100;
+  s_current_frame.frame_brightness   = 70;
   reset_render_phase();
 }
 
@@ -184,11 +184,11 @@ static void handle_link_down_cmd(const char *payload) {
   (void)payload;
   s_link_state = LINK_STATE_DOWN;
   s_link_change_us = now_us();
-  s_current_frame.frame_num = 0; // not a partition frame -- hardcoded pattern
+  s_current_frame.frame_num = 22; // hardcoded pattern, not read from partition -- 22 matches the old firmware's solid-yellow frame number
   fill_solid(s_current_frame.frame_data, 255, 255, 0); // yellow
   s_current_frame.frame_blink_ms     = LINK_DOWN_BLINK_MS;
   s_current_frame.frame_rot_speed_ms = 0;
-  s_current_frame.frame_brightness   = 100;
+  s_current_frame.frame_brightness   = 70;
   reset_render_phase();
 }
 

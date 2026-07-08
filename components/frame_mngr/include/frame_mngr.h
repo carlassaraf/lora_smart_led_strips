@@ -30,7 +30,7 @@ void frame_mngr_cmd_dispatch(const char *cmd, const char *payload);
 /**
  * @brief Notify the frame manager that the cellular/MQTT link just became
  *        ready. Applies the connected default (frame 3, 100ms rotation, no
- *        blink, full brightness); any FRM/BRI/BLK/ROT command received
+ *        blink, 70% brightness); any FRM/BRI/BLK/ROT command received
  *        afterwards overrides its own field on top of that.
  * @note Queued to frame_mngr_task, safe to call from any task (e.g. a
  *       CELLULAR_EVENT_READY handler on the event-loop task).
