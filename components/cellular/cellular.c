@@ -80,11 +80,16 @@ static esp_mqtt_client_handle_t s_mqtt;
 static SemaphoreHandle_t        s_mqtt_lock;
 static uint8_t                  s_failures     = 0;
 static uint8_t                  s_reset_cycles = 0;
+/** Whether CELLULAR_EVENT_LOST has already been posted for the current run
+ *  of consecutive failures -- guards against re-posting it on every single
+ *  TEARDOWN cycle while stuck retrying past CELLULAR_LOST_EVENT_THRESHOLD. */
+static bool                     s_lost_posted  = false;
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
     s_failures     = 0;
     s_reset_cycles = 0;
+    s_lost_posted  = false;
 }
 
 /**
@@ -321,7 +326,6 @@ static void supervisor_task(void *arg) {
             xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP,
                                  pdFALSE, pdFALSE, portMAX_DELAY);
             ESP_LOGW(TAG, "Connection lost, tearing down");
-            esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_LOST, NULL, 0, portMAX_DELAY);
             state = SV_TEARDOWN;
             break;
         }
@@ -330,6 +334,13 @@ static void supervisor_task(void *arg) {
             stop_mqtt();
             if (s_dce) esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND);
             s_failures++;
+
+            if (!s_lost_posted && s_failures >= CONFIG_CELLULAR_LOST_EVENT_THRESHOLD) {
+                /* Only fires once per run of consecutive failures -- a single
+                 * transient blip that reconnects quickly never reaches here. */
+                esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_LOST, NULL, 0, portMAX_DELAY);
+                s_lost_posted = true;
+            }
 
             if (s_failures < CONFIG_CELLULAR_RECONNECT_MAX_ATTEMPTS) {
                 vTaskDelay(pdMS_TO_TICKS(3000));

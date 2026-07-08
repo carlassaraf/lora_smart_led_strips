@@ -55,8 +55,13 @@ ESP_EVENT_DECLARE_BASE(CELLULAR_EVENT);
 typedef enum {
     CELLULAR_EVENT_READY = 0, /**< PPP up, MQTT connected and subscribed. event_data: NULL.
                                 *   Posted from mqtt_event_handler() on MQTT_EVENT_SUBSCRIBED. */
-    CELLULAR_EVENT_LOST,      /**< PPP or MQTT dropped; supervisor is retrying. event_data: NULL.
-                                *   Posted from supervisor_task() when leaving the MQTT state. */
+    CELLULAR_EVENT_LOST,      /**< PPP or MQTT dropped and stayed down for
+                                *   CELLULAR_LOST_EVENT_THRESHOLD consecutive
+                                *   reconnect failures (debounced -- a single
+                                *   transient drop that reconnects quickly
+                                *   never posts this). event_data: NULL.
+                                *   Posted once from supervisor_task(), in
+                                *   SV_TEARDOWN, per run of failures. */
     CELLULAR_EVENT_MQTT_DATA, /**< MQTT message received. event_data: cellular_mqtt_data_t*.
                                 *   Posted from mqtt_event_handler() on MQTT_EVENT_DATA. */
     CELLULAR_EVENT_ERROR,     /**< Gave up after CELLULAR_MAX_RESET_CYCLES modem-reset cycles
