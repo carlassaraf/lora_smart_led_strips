@@ -129,8 +129,9 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
  * Meant to be triggered by an MQTT command (e.g. "STA", since the MQTT
  * command grammar only looks at the first 3 bytes anyway), so it can only
  * be called while MQTT is actually connected -- the report is unconditionally
- * labeled "LINK=UP" rather than a caller-supplied context, unlike the SMS
- * variant which can also run mid-reconnect.
+ * labeled "Link: up" rather than a caller-supplied context, unlike the SMS
+ * variant which can also run mid-reconnect. Unlike the SMS report, this one
+ * is a full-sentence, human-readable report (not squeezed into 160 chars).
  *
  * @return Whatever cellular_mqtt_publish() returns.
  */
