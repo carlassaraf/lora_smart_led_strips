@@ -1,5 +1,8 @@
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 #include "esp_log.h"
 #include "esp_random.h"
@@ -27,6 +30,7 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
 #define CONNECT_FIRST_FRAME       3U      /**< First frame shown whenever recovering from a visible disconnect. */
 #define DISCONNECTED_FALLBACK_MS  60000U  /**< How long the indicator can stay raised before giving up on waiting and looping (from CONNECT_FIRST_FRAME) anyway. */
 #define RENDER_TICK_MS            100U    /**< Cadence of the render/timer step below. */
+#define CMD_MAX_INTERVAL_MS       3600000U /**< Sanity ceiling for BLK/ROT payloads (1h) -- not a technical limit, just a bound against garbage/absurd values. */
 /** @} */
 
 // Current frame structure -- base pattern + blink/brightness/rotation settings.
@@ -60,6 +64,9 @@ static int64_t       s_indicator_raised_us   = 0; /**< When the overlay was last
 
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 
+/** Optional sink for command-rejection diagnostics; see frame_mngr_set_error_callback(). */
+static frame_mngr_error_cb_t s_error_cb = NULL;
+
 // Frame manager task prototype
 static void frame_mngr_task(void *arg);
 // Dispatch command handlers
@@ -81,6 +88,8 @@ static void reset_render_phase(void);
 static void reset_rotation_phase(void);
 static void reset_indicator_phase(void);
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b);
+static bool parse_int_payload(const char *payload, long min, long max, int *out);
+static void report_error(const char *fmt, ...);
 static uint16_t pick_random_frame(void);
 static void load_frame_or_warn(uint16_t frame_num);
 static inline int64_t now_us(void) { return esp_timer_get_time(); }
@@ -108,6 +117,10 @@ void frame_mngr_init(void) {
   xTaskCreate(frame_mngr_task, "frame_mngr_task", 4096, NULL, 5, NULL);
 }
 
+void frame_mngr_set_error_callback(frame_mngr_error_cb_t cb) {
+  s_error_cb = cb;
+}
+
 static void send_cmd(const char *cmd, const char *payload) {
   frame_cmd_t cmd_data = {0};
   strncpy(cmd_data.cmd, cmd, sizeof(cmd_data.cmd) - 1);
@@ -117,7 +130,22 @@ static void send_cmd(const char *cmd, const char *payload) {
   }
 }
 
+/**
+ * @brief Commands accepted from frame_mngr_cmd_dispatch() (i.e. from MQTT,
+ *        via main.c) but NOT from anywhere else -- link-state changes are
+ *        only legitimate coming from the cellular component itself, via
+ *        frame_mngr_set_link_up()/_down(), which call send_cmd() directly
+ *        and so bypass this check entirely.
+ */
+static bool is_internal_only_cmd(const char *cmd) {
+  return strcmp(cmd, "CON") == 0 || strcmp(cmd, "DIS") == 0;
+}
+
 void frame_mngr_cmd_dispatch(const char *cmd, const char *payload) {
+  if (is_internal_only_cmd(cmd)) {
+    report_error("Rejected '%s': internal-only, not externally triggerable", cmd);
+    return;
+  }
   send_cmd(cmd, payload);
 }
 
@@ -169,39 +197,50 @@ static void frame_mngr_task(void *arg) {
  * @param payload The payload containing the frame number to read.
  */
 static void handle_frame_cmd(const char *payload) {
-  int frame_num = atoi(payload);
-  if (frame_num > 0 && frame_num <= frame_partition_frame_count()) {
+  int frame_num;
+  if (parse_int_payload(payload, 1, frame_partition_frame_count(), &frame_num)) {
     load_frame_or_warn((uint16_t)frame_num);
     reset_rotation_phase();
     s_loop_enabled = false;
   } else {
-    ESP_LOGW(TAG, "Invalid frame number: %d", frame_num);
+    report_error("Rejected FRM payload '%s' (must be an integer 1-%u)",
+                 payload ? payload : "(null)", (unsigned)frame_partition_frame_count());
   }
 }
 
 static void handle_brightness_cmd(const char *payload) {
-  int val = atoi(payload);
-  if (val < 0) val = 0;
-  if (val > 100) val = 100;
-  s_current_frame.frame_brightness = (uint32_t)val;
-  s_loop_enabled = false;
+  int val;
+  if (parse_int_payload(payload, 0, 100, &val)) {
+    s_current_frame.frame_brightness = (uint32_t)val;
+    s_loop_enabled = false;
+  } else {
+    report_error("Rejected BRI payload '%s' (must be an integer 0-100)", payload ? payload : "(null)");
+  }
 }
 
 static void handle_blink_cmd(const char *payload) {
-  int val = atoi(payload);
-  if (val < 0) val = 0;
-  s_current_frame.frame_blink_ms = (uint32_t)val;
-  s_blink_on = true;
-  s_blink_toggle_us = now_us();
-  s_loop_enabled = false;
+  int val;
+  if (parse_int_payload(payload, 0, CMD_MAX_INTERVAL_MS, &val)) {
+    s_current_frame.frame_blink_ms = (uint32_t)val;
+    s_blink_on = true;
+    s_blink_toggle_us = now_us();
+    s_loop_enabled = false;
+  } else {
+    report_error("Rejected BLK payload '%s' (must be an integer 0-%u)",
+                 payload ? payload : "(null)", (unsigned)CMD_MAX_INTERVAL_MS);
+  }
 }
 
 static void handle_rotate_cmd(const char *payload) {
-  int val = atoi(payload);
-  if (val < 0) val = 0;
-  s_current_frame.frame_rot_speed_ms = (uint32_t)val;
-  reset_rotation_phase();
-  s_loop_enabled = false;
+  int val;
+  if (parse_int_payload(payload, 0, CMD_MAX_INTERVAL_MS, &val)) {
+    s_current_frame.frame_rot_speed_ms = (uint32_t)val;
+    reset_rotation_phase();
+    s_loop_enabled = false;
+  } else {
+    report_error("Rejected ROT payload '%s' (must be an integer 0-%u)",
+                 payload ? payload : "(null)", (unsigned)CMD_MAX_INTERVAL_MS);
+  }
 }
 
 /** @brief Reverses the rotation (marquee) direction; takes effect from the current offset onward. */
@@ -295,6 +334,46 @@ static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b) {
     buf[i * 3 + 0] = b;
     buf[i * 3 + 1] = r;
     buf[i * 3 + 2] = g;
+  }
+}
+
+/**
+ * @brief Strictly parses a command payload as a base-10 integer in [min, max].
+ *
+ * Unlike atoi() (which silently returns 0 for anything it can't parse,
+ * indistinguishable from an explicit "0" payload), this requires the whole
+ * payload to be a valid, fully-consumed integer -- garbage, empty, or
+ * partially-numeric payloads ("", "abc", "12abc") are all rejected rather
+ * than silently coerced into some value.
+ *
+ * @param out Only written on success.
+ * @return true if payload was a valid integer within range.
+ */
+static bool parse_int_payload(const char *payload, long min, long max, int *out) {
+  if (!payload || *payload == '\0') return false;
+  char *endptr = NULL;
+  errno = 0;
+  long val = strtol(payload, &endptr, 10);
+  if (endptr == payload || *endptr != '\0' || errno == ERANGE) return false;
+  if (val < min || val > max) return false;
+  *out = (int)val;
+  return true;
+}
+
+/**
+ * @brief Logs a rejected-command message locally and, if registered, hands
+ *        it to the error callback (see frame_mngr_set_error_callback()) --
+ *        e.g. so main.c can publish it back over MQTT for remote monitoring.
+ */
+static void report_error(const char *fmt, ...) {
+  char buf[128];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  ESP_LOGW(TAG, "%s", buf);
+  if (s_error_cb) {
+    s_error_cb(buf);
   }
 }
 

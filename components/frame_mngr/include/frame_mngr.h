@@ -30,6 +30,23 @@ typedef struct {
 /** @brief Initialize the frame manager, frame storage, and LED strips. */
 void frame_mngr_init(void);
 
+/** @brief Called with a human-readable message whenever a command is rejected. */
+typedef void (*frame_mngr_error_cb_t)(const char *message);
+
+/**
+ * @brief Registers a callback for command-rejection diagnostics (e.g. to
+ *        publish them back over MQTT so they're visible without serial
+ *        console access -- see main.c). NULL disables it (the default);
+ *        rejections are always logged locally via ESP_LOG regardless of
+ *        whether a callback is set.
+ * @note Called synchronously from whichever context rejected the command --
+ *       frame_mngr_cmd_dispatch()'s caller for an internal-only command
+ *       (e.g. "CON"/"DIS" arriving over MQTT; typically the event-loop
+ *       task), or frame_mngr_task itself for a bad payload. Keep it quick
+ *       and non-blocking, same constraint as a CELLULAR_EVENT handler.
+ */
+void frame_mngr_set_error_callback(frame_mngr_error_cb_t cb);
+
 /**
  * @brief Best-effort snapshot of the current display/loop state.
  * @param out Destination; unmodified if NULL.

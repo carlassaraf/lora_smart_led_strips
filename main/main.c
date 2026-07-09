@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdio.h>
 
 #include "esp_log.h"
 
@@ -10,6 +11,7 @@
 #include "power_sense.h"
 
 static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
+static void on_frame_mngr_error(const char *message);
 
 void app_main(void)
 {
@@ -24,8 +26,36 @@ void app_main(void)
   };
   cellular_init(&config);
   frame_mngr_init();
+  frame_mngr_set_error_callback(on_frame_mngr_error);
   power_sense_init();
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
+}
+
+/**
+ * @brief Publishes rejected-command diagnostics (bad payload, or an
+ *        internal-only command like CON/DIS arriving over MQTT) back to the
+ *        log topic, so they're visible to whatever's monitoring it without
+ *        needing serial console access.
+ * @note Called synchronously from frame_mngr -- either the event-loop task
+ *       (for a synchronously-rejected command) or frame_mngr_task (for a bad
+ *       payload); cellular_mqtt_publish() is safe from any task.
+ */
+static void on_frame_mngr_error(const char *message)
+{
+  cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, message, 0, false);
+}
+
+/** @brief Human-readable name for a command code, for the received-command log line. */
+static const char *cmd_description(const char *cmd)
+{
+  if (strcmp(cmd, "FRM") == 0) return "load frame";
+  if (strcmp(cmd, "BRI") == 0) return "set brightness";
+  if (strcmp(cmd, "BLK") == 0) return "set blink interval";
+  if (strcmp(cmd, "ROT") == 0) return "set rotation speed";
+  if (strcmp(cmd, "INV") == 0) return "invert rotation direction";
+  if (strcmp(cmd, "AUT") == 0) return "resume automatic loop";
+  if (strcmp(cmd, "STA") == 0) return "status request";
+  return "unknown command";
 }
 
 /**
@@ -49,12 +79,18 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
     case CELLULAR_EVENT_MQTT_DATA: {
       cellular_mqtt_data_t *msg = (cellular_mqtt_data_t *)event_data;
       ESP_LOGI("CELLULAR", "MQTT message received on topic %s: %s", msg->topic, msg->payload);
-      // Echo the received message back to the broker on the configured publish topic
-      cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, msg->payload, 0, false);
-      // First three characters of the topic are the command, e.g., "FRM", "BRI", "BLK", "ROT", rest is payload
+      // First three characters of the payload are the command, e.g., "FRM", "BRI", "BLK", "ROT", rest is payload
       char cmd[4] = {0}; char *payload = NULL;
       strncpy(cmd, msg->payload, sizeof(cmd) - 1);
       cmd[sizeof(cmd) - 1] = '\0'; payload = msg->payload + 3; // Skip the command part
+      // Log a human-readable description of the received command to the log topic
+      char log_msg[96];
+      if (payload[0] != '\0') {
+        snprintf(log_msg, sizeof(log_msg), "Received command: %s ('%s') with value '%s'", cmd_description(cmd), cmd, payload);
+      } else {
+        snprintf(log_msg, sizeof(log_msg), "Received command: %s ('%s')", cmd_description(cmd), cmd);
+      }
+      cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, log_msg, 0, false);
       if (strcmp(cmd, "STA") == 0) {
         // "STA"(T): publish a full system status report instead of a frame command
         cellular_publish_status();

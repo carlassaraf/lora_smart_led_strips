@@ -60,9 +60,10 @@ static const char *TAG = "cellular";
  * rather than a queue.
  * @{
  */
-#define BIT_PPP_GOT_IP  BIT0 /**< Set on IP_EVENT_PPP_GOT_IP. */
-#define BIT_PPP_LOST_IP BIT1 /**< Set on IP_EVENT_PPP_LOST_IP. */
-#define BIT_MQTT_LOST   BIT2 /**< Set on MQTT_EVENT_DISCONNECTED. */
+#define BIT_PPP_GOT_IP      BIT0 /**< Set on IP_EVENT_PPP_GOT_IP. */
+#define BIT_PPP_LOST_IP     BIT1 /**< Set on IP_EVENT_PPP_LOST_IP. */
+#define BIT_MQTT_LOST       BIT2 /**< Set on MQTT_EVENT_DISCONNECTED. */
+#define BIT_MQTT_SUBSCRIBED BIT3 /**< Set on MQTT_EVENT_SUBSCRIBED -- see SV_MQTT's subscribe-ack timeout. */
 /** @} */
 
 /** @brief supervisor_task() states — see docs/state_machine.md §3 for the transition diagram. */
@@ -138,10 +139,16 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT connected, subscribing to %s", s_config.sub_topic);
-        esp_mqtt_client_subscribe(event->client, s_config.sub_topic, 0);
+        if (esp_mqtt_client_subscribe(event->client, s_config.sub_topic, 0) < 0) {
+            /* Doesn't mean the connection is dead -- SV_MQTT's
+             * CELLULAR_SUBSCRIBE_TIMEOUT_MS wait (guarding exactly this: no
+             * BIT_MQTT_SUBSCRIBED ever arriving) will catch it either way. */
+            ESP_LOGW(TAG, "esp_mqtt_client_subscribe() rejected immediately");
+        }
         break;
     case MQTT_EVENT_SUBSCRIBED:
         mark_connected();
+        xEventGroupSetBits(s_events, BIT_MQTT_SUBSCRIBED);
         esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_READY, NULL, 0, portMAX_DELAY);
         break;
     case MQTT_EVENT_DISCONNECTED:
@@ -271,6 +278,43 @@ static void build_status_report(char *buf, size_t buf_size, const char *link_sta
              fm.loop_enabled ? "LOOP" : "MANUAL",
              link_status, rssi, reg_state,
              power_sense_12v_present() ? "PRESENT" : "ABSENT",
+             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
+}
+
+/** @brief Plain-English name for an esp_modem network registration state code. */
+static const char *reg_state_description(int reg_state) {
+    switch (reg_state) {
+        case 0:  return "not registered, not searching";
+        case 1:  return "registered (home network)";
+        case 2:  return "searching for network";
+        case 3:  return "registration denied";
+        case 5:  return "registered (roaming)";
+        default: return "unknown";
+    }
+}
+
+/**
+ * @brief Full-sentence status report for the MQTT log topic (unlike
+ *        build_status_report(), not constrained to fit in a 160-char SMS).
+ */
+static void build_status_report_verbose(char *buf, size_t buf_size, const char *link_status) {
+    frame_mngr_status_t fm;
+    frame_mngr_get_status(&fm);
+
+    int rssi = 0, ber = 0, reg_state = -1;
+    esp_modem_get_signal_quality(s_dce, &rssi, &ber);
+    esp_modem_get_network_registration_state(s_dce, &reg_state);
+
+    snprintf(buf, buf_size,
+             "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
+             "Link: %s. Signal RSSI %d, registration: %s.\n"
+             "12V rail: %s.\n"
+             "Frames stored: %u of %u.",
+             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
+             fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
+             fm.loop_enabled ? "automatic loop" : "manual (paused)",
+             link_status, rssi, reg_state_description(reg_state),
+             power_sense_12v_present() ? "present" : "absent",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
@@ -537,12 +581,30 @@ static void supervisor_task(void *arg) {
         }
 
         case SV_MQTT: {
-            xEventGroupClearBits(s_events, BIT_MQTT_LOST);
+            xEventGroupClearBits(s_events, BIT_MQTT_LOST | BIT_MQTT_SUBSCRIBED);
             if (start_mqtt() != ESP_OK) {
                 ESP_LOGE(TAG, "MQTT start failed");
                 state = SV_TEARDOWN;
                 break;
             }
+
+            /* MQTT_EVENT_CONNECTED alone isn't "ready" -- the broker still
+             * has to ack the subscribe (MQTT_EVENT_SUBSCRIBED) before the
+             * app is told CELLULAR_EVENT_READY. Without this bounded wait, a
+             * broker that accepts the connection but never acks (or never
+             * even receives) the subscribe would leave the supervisor
+             * sitting here indefinitely -- "connected" at the transport
+             * level, but never functional, with no path back to a retry. */
+            EventBits_t sub_bits = xEventGroupWaitBits(s_events, BIT_MQTT_SUBSCRIBED | BIT_MQTT_LOST | BIT_PPP_LOST_IP,
+                                                        pdFALSE, pdFALSE,
+                                                        pdMS_TO_TICKS(CONFIG_CELLULAR_SUBSCRIBE_TIMEOUT_MS));
+            if (!(sub_bits & BIT_MQTT_SUBSCRIBED)) {
+                ESP_LOGW(TAG, "MQTT connected but never subscribed within %dms, tearing down",
+                         CONFIG_CELLULAR_SUBSCRIBE_TIMEOUT_MS);
+                state = SV_TEARDOWN;
+                break;
+            }
+
             while (1) {
                 EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP,
                                                         pdFALSE, pdFALSE,
@@ -649,7 +711,7 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
 }
 
 esp_err_t cellular_publish_status(void) {
-    char report[161];
-    build_status_report(report, sizeof(report), "UP");
+    char report[256];
+    build_status_report_verbose(report, sizeof(report), "up");
     return cellular_mqtt_publish(s_config.pub_topic, report, 0, false);
 }
