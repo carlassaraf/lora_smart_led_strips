@@ -14,6 +14,11 @@
 /** @brief 10MHz RMT resolution (0.1us/tick) -- matches the encoder's WS2812-family timing. */
 #define RGB_STRIP_RMT_RESOLUTION_HZ 10000000
 
+/** @brief Generous margin above the ~3-4ms a real transmission takes, to
+ *  absorb brief system-wide stalls (observed in practice tied to PPP/MQTT
+ *  connection events) without hard-failing on every one of them. */
+#define RGB_STRIP_TX_WAIT_TIMEOUT_MS 300U
+
 static const char *TAG = "rgb_strip";
 
 static const int s_gpio[RGB_STRIP_COUNT] = {
@@ -61,12 +66,30 @@ esp_err_t rgb_strip_init(void) {
 esp_err_t rgb_strip_show(const uint8_t *pixels, size_t len) {
     if (!pixels || len != RGB_STRIP_BYTES_PER_STRIP) return ESP_ERR_INVALID_ARG;
 
+    /* Every channel is attempted regardless of whether an earlier one
+     * failed -- a fault isolated to one strip (bad connector, marginal
+     * wiring, etc.) shouldn't also stop the other two from updating.
+     * Logs the specific GPIO on failure, since the RMT driver's own log
+     * ("flush timeout" etc.) doesn't say which channel it was. */
     rmt_transmit_config_t tx_cfg = { .loop_count = 0 };
+    esp_err_t first_err = ESP_OK;
     for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
         esp_err_t err = rmt_transmit(s_channel[i], s_encoder[i], pixels, len, &tx_cfg);
-        if (err != ESP_OK) return err;
-        err = rmt_tx_wait_all_done(s_channel[i], pdMS_TO_TICKS(100));
-        if (err != ESP_OK) return err;
+        if (err == ESP_OK) {
+            err = rmt_tx_wait_all_done(s_channel[i], pdMS_TO_TICKS(RGB_STRIP_TX_WAIT_TIMEOUT_MS));
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "strip %d (GPIO%d) failed: %s -- resetting that channel",
+                     i, s_gpio[i], esp_err_to_name(err));
+            if (first_err == ESP_OK) first_err = err;
+            /* A timed-out wait leaves the channel wedged -- observed in
+             * practice failing on every subsequent tick, not just once --
+             * so disable+re-enable to clear whatever internal state that
+             * left behind rather than losing that strip for the rest of
+             * the runtime. */
+            rmt_disable(s_channel[i]);
+            rmt_enable(s_channel[i]);
+        }
     }
-    return ESP_OK;
+    return first_err;
 }
