@@ -40,6 +40,7 @@
 #include "mqtt_client.h"
 #include "frame_mngr.h"
 #include "frame_partition.h"
+#include "power_sense.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -263,12 +264,13 @@ static void build_status_report(char *buf, size_t buf_size, const char *link_sta
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "LINK=%s RSSI=%d REG=%d\n"
-             "12V=N/A (not wired yet)\n"
+             "12V=%s\n"
              "FRAMES=%u/%u",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
              link_status, rssi, reg_state,
+             power_sense_12v_present() ? "PRESENT" : "ABSENT",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
