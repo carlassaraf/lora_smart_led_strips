@@ -5,6 +5,7 @@
 
 #include "cellular.h"
 #include "frame_mngr.h"
+#include "power_sense.h"
 
 static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
 
@@ -21,6 +22,7 @@ void app_main(void)
   };
   cellular_init(&config);
   frame_mngr_init();
+  power_sense_init();
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
 }
 
