@@ -19,12 +19,14 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
 /** @name Loop / indicator defaults / timing
  * @{
  */
-#define INDICATOR_BLINK_MS      200U    /**< Disconnected-indicator overlay: yellow, blinking every 200ms. */
-#define LOOP_ROTATE_MS          100U    /**< Rotation speed applied whenever the loop (re)starts. */
-#define LOOP_SWITCH_MS          60000U  /**< How often the loop picks a new random frame. */
-#define LOOP_EXCLUDE_FRAME      21U     /**< Never picked by the loop. */
-#define LOOP_DEFAULT_BRIGHTNESS 70U     /**< Brightness applied whenever the loop (re)starts. */
-#define RENDER_TICK_MS          100U    /**< Cadence of the render/timer step below. */
+#define INDICATOR_BLINK_MS        200U    /**< Disconnected-indicator overlay: yellow, blinking every 200ms. */
+#define LOOP_ROTATE_MS            100U    /**< Rotation speed applied whenever the loop (re)starts. */
+#define LOOP_SWITCH_MS            60000U  /**< How often the loop picks a new random frame. */
+#define LOOP_EXCLUDE_FRAME        21U     /**< Never picked by the loop. */
+#define LOOP_DEFAULT_BRIGHTNESS   70U     /**< Brightness applied whenever the loop (re)starts. */
+#define CONNECT_FIRST_FRAME       3U      /**< First frame shown whenever recovering from a visible disconnect. */
+#define DISCONNECTED_FALLBACK_MS  60000U  /**< How long the indicator can stay raised before giving up on waiting and looping (from CONNECT_FIRST_FRAME) anyway. */
+#define RENDER_TICK_MS            100U    /**< Cadence of the render/timer step below. */
 /** @} */
 
 // Current frame structure -- base pattern + blink/brightness/rotation settings.
@@ -53,6 +55,7 @@ static uint16_t      s_rotate_offset    = 0; /**< In LEDs, 0..RGB_STRIP_LED_COUN
 static bool          s_link_lost_indicator = true;
 static bool          s_indicator_blink_on    = true;
 static int64_t       s_indicator_toggle_us   = 0;
+static int64_t       s_indicator_raised_us   = 0; /**< When the overlay was last raised -- drives DISCONNECTED_FALLBACK_MS. */
 
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 
@@ -69,6 +72,9 @@ static void handle_link_down_cmd(const char *payload);
 // Render/loop helpers
 static void render_tick(void);
 static void enter_loop_mode(void);
+static void enter_loop_mode_with_frame(uint16_t frame_num);
+static void resume_from_disconnect(void);
+static void raise_indicator(void);
 static void reset_render_phase(void);
 static void reset_rotation_phase(void);
 static void reset_indicator_phase(void);
@@ -124,8 +130,7 @@ static void frame_mngr_task(void *arg) {
   // Boot default: presumed disconnected until the first CON, loop primed and
   // running in the background so it's already showing something sensible the
   // moment the indicator overlay lifts.
-  s_link_lost_indicator = true;
-  reset_indicator_phase();
+  raise_indicator();
   enter_loop_mode();
 
   while (1) {
@@ -192,22 +197,53 @@ static void handle_resume_cmd(const char *payload) {
   enter_loop_mode();
 }
 
-/** @brief Clears the disconnected-indicator overlay; does not touch the loop/pause state. */
+/**
+ * @brief Clears the disconnected-indicator overlay. Only acts if the
+ *        overlay was actually raised (a *visible* disconnect happened) --
+ *        recovering from one always resumes the loop from CONNECT_FIRST_FRAME,
+ *        overriding any earlier pause. A CON that follows a blip too brief to
+ *        ever raise the overlay is a no-op, so a paused manual frame survives
+ *        reconnects that were never actually shown to the user.
+ */
 static void handle_link_up_cmd(const char *payload) {
   (void)payload;
-  s_link_lost_indicator = false;
+  if (s_link_lost_indicator) {
+    resume_from_disconnect();
+  }
 }
 
 /** @brief Raises the disconnected-indicator overlay; does not touch the loop/pause state. */
 static void handle_link_down_cmd(const char *payload) {
   (void)payload;
+  raise_indicator();
+}
+
+/**
+ * @brief Common "recovering from a visible disconnect" action: forces a
+ *        fresh loop start from CONNECT_FIRST_FRAME (overriding any pause)
+ *        and clears the indicator. Used both when CON arrives after the
+ *        overlay was actually raised, and when DISCONNECTED_FALLBACK_MS
+ *        elapses without ever reconnecting.
+ */
+static void resume_from_disconnect(void) {
+  enter_loop_mode_with_frame(CONNECT_FIRST_FRAME);
+  s_link_lost_indicator = false;
+}
+
+static void raise_indicator(void) {
   s_link_lost_indicator = true;
+  s_indicator_raised_us = now_us();
   reset_indicator_phase();
 }
 
 /** @brief (Re)starts the background loop: random frame, 100ms rotation, no blink, 70% brightness. */
 static void enter_loop_mode(void) {
-  load_frame_or_warn(pick_random_frame());
+  enter_loop_mode_with_frame(pick_random_frame());
+}
+
+/** @brief Same as enter_loop_mode(), but with an explicit frame instead of a random pick. */
+static void enter_loop_mode_with_frame(uint16_t frame_num) {
+  load_frame_or_warn(frame_num);
   s_current_frame.frame_blink_ms     = 0;
   s_current_frame.frame_rot_speed_ms = LOOP_ROTATE_MS;
   s_current_frame.frame_brightness   = LOOP_DEFAULT_BRIGHTNESS;
@@ -268,6 +304,13 @@ static uint16_t pick_random_frame(void) {
  */
 static void render_tick(void) {
   int64_t t = now_us();
+
+  // Give up waiting after DISCONNECTED_FALLBACK_MS: start looping from
+  // CONNECT_FIRST_FRAME anyway, even though still not actually reconnected.
+  if (s_link_lost_indicator &&
+      (t - s_indicator_raised_us) >= (int64_t)DISCONNECTED_FALLBACK_MS * 1000) {
+    resume_from_disconnect();
+  }
 
   // Background loop: pick a new random frame every LOOP_SWITCH_MS, regardless
   // of link connectivity -- it keeps running even while masked by the
