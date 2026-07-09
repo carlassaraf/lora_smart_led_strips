@@ -24,9 +24,10 @@ config CELLULAR_MQTT_SUB_TOPIC
 
 config CELLULAR_MQTT_PUB_TOPIC
     string "MQTT Publish Topic"
-    default "columna/ack"
+    default "columna/log"
     help
-      The topic to publish to when connecting to the MQTT broker.
+      The topic to publish human-readable logs to (command acks, rejected
+      commands, status reports) when connecting to the MQTT broker.
 
 config CELLULAR_MQTT_USERNAME
     string "MQTT Username"
