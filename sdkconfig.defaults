@@ -11,3 +11,7 @@ CONFIG_CELLULAR_CONNECT_TIMEOUT_MS=30000
 CONFIG_CELLULAR_RECONNECT_MAX_ATTEMPTS=5
 CONFIG_CELLULAR_MAX_RESET_CYCLES=5
 CONFIG_CELLULAR_HAS_RESET_GPIO=n
+
+# SMS status-report feature: AT+CMGL responses (possibly several unread
+# messages) need more room than esp_modem's 128-byte default.
+CONFIG_ESP_MODEM_C_API_STR_MAX=512
