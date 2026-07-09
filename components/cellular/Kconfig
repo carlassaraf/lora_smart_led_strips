@@ -69,4 +69,52 @@ menu "Cellular Modem (A76XX)"
         depends on CELLULAR_HAS_RESET_GPIO
         default 4
 
+    config CELLULAR_SMS_FORCED_CHECK_INTERVAL_MS
+        int "Safety-net: force an SMS check even while stably connected, every this many ms"
+        default 3600000
+        help
+            The normal, disruption-free SMS check runs every time the
+            supervisor is already retrying a broken connection (SV_CONNECT
+            passes through COMMAND mode before every dial attempt anyway) --
+            exactly when an SMS backup channel matters most, at zero extra
+            cost. This setting only covers the rarer case where the device
+            stays connected indefinitely and MQTT itself goes silently
+            unresponsive without ever tripping a reconnect: it forces one by
+            tearing down and redialing the PPP session (esp_modem_set_mode
+            COMMAND -> DATA, the same mechanism used to establish the
+            connection in the first place). That's a real, app-visible
+            connection gap each time it fires -- keep this long (default:
+            1 hour).
+
+    config CELLULAR_SMS_TRIGGER
+        string "SMS body that triggers a status reply"
+        default "STAT"
+        help
+            Case-insensitive, matched against the trimmed message body.
+
+    config CELLULAR_SMS_TRUSTED_NUMBER
+        string "Only reply to SMS from this number (blank = reply to anyone)"
+        default ""
+        help
+            Simple substring match against the sender field AT+CMGL reports
+            (format varies by carrier -- may or may not include "+"/country
+            code), not strict equality. Leaving this blank means *any*
+            sender who texts CELLULAR_SMS_TRIGGER gets a full system status
+            reply; strongly recommended to set this once you've confirmed
+            the exact format your carrier reports for your own number.
+
+    config CELLULAR_DISABLE_DATA_CONNECTION
+        bool "Disable the PPP/MQTT data connection (SMS-only test mode)"
+        default n
+        help
+            For isolating SMS testing: a SIM auto-connects to the carrier's
+            data network as soon as it registers, which normally leads
+            straight to MQTT and makes it hard to test the SMS backup
+            channel on its own. When enabled, the supervisor never dials
+            the PPP data session (so MQTT never starts either) -- it just
+            stays parked in SV_CONNECT, in COMMAND mode, calling
+            check_sms() every few seconds so you can text
+            CELLULAR_SMS_TRIGGER and see replies without the device ever
+            going online. Not meant to be left on in normal operation.
+
 endmenu

@@ -29,6 +29,8 @@
  */
 
 #include <string.h>
+#include <stdio.h>
+#include <strings.h>
 #include "cellular.h"
 #include "sdkconfig.h"
 #include "esp_log.h"
@@ -36,6 +38,8 @@
 #include "esp_netif_ppp.h"
 #include "esp_modem_api.h"
 #include "mqtt_client.h"
+#include "frame_mngr.h"
+#include "frame_partition.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -232,6 +236,197 @@ static void reset_modem(void) {
 }
 
 /**
+ * @brief Builds the "STAT" SMS reply body: current display/loop state (from
+ *        frame_mngr, a deliberate exception to this component otherwise
+ *        being topic/content-agnostic -- a status report is inherently
+ *        cross-cutting), fresh signal/registration readings (we're already
+ *        in command mode here, so no extra cost to ask), and frame storage
+ *        stats.
+ * @param link_status Caller-supplied label for the connection context this
+ *        check is running in -- PPP/MQTT are necessarily both down at the
+ *        exact instant any SMS check runs (COMMAND mode has no live PPP
+ *        session by definition), so this can't be read back live; it just
+ *        reflects *why* check_sms() was called: "RECONNECTING" from
+ *        SV_CONNECT (a real outage in progress -- the actual point of this
+ *        feature), or "UP" from poll_sms_forced() (was stable a moment ago,
+ *        will be again shortly).
+ * @note Called from supervisor_task(), synchronously, from within check_sms().
+ */
+static void build_status_report(char *buf, size_t buf_size, const char *link_status) {
+    frame_mngr_status_t fm;
+    frame_mngr_get_status(&fm);
+
+    int rssi = 0, ber = 0, reg_state = -1;
+    esp_modem_get_signal_quality(s_dce, &rssi, &ber);
+    esp_modem_get_network_registration_state(s_dce, &reg_state);
+
+    snprintf(buf, buf_size,
+             "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
+             "LINK=%s RSSI=%d REG=%d\n"
+             "12V=N/A (not wired yet)\n"
+             "FRAMES=%u/%u",
+             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
+             fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
+             fm.loop_enabled ? "LOOP" : "MANUAL",
+             link_status, rssi, reg_state,
+             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
+}
+
+/**
+ * @brief Parses one "+CMGL: <index>,\"REC UNREAD\",\"<sender>\",..." header line.
+ * @return true if index/sender were extracted; the rest of the line (status,
+ *         timestamp) is intentionally ignored.
+ */
+static bool parse_cmgl_header(const char *line, int *index, char *sender, size_t sender_size) {
+    const char *colon = strchr(line, ':');
+    if (!colon) return false;
+    char status[24] = {0};
+    char sender_buf[32] = {0};
+    if (sscanf(colon + 1, " %d,\"%23[^\"]\",\"%31[^\"]\"", index, status, sender_buf) < 3) {
+        return false;
+    }
+    strlcpy(sender, sender_buf, sender_size);
+    return true;
+}
+
+/** @brief Case-insensitive match of a (possibly whitespace-padded) SMS body against CELLULAR_SMS_TRIGGER. */
+static bool body_matches_trigger(const char *body) {
+    while (*body == ' ' || *body == '\t') body++;
+    size_t len = strlen(body);
+    while (len > 0 && (body[len - 1] == ' ' || body[len - 1] == '\t' ||
+                        body[len - 1] == '\r' || body[len - 1] == '\n')) {
+        len--;
+    }
+    size_t trigger_len = strlen(CONFIG_CELLULAR_SMS_TRIGGER);
+    return len == trigger_len && strncasecmp(body, CONFIG_CELLULAR_SMS_TRIGGER, trigger_len) == 0;
+}
+
+/**
+ * @brief Handles one parsed "REC UNREAD" entry: replies if it's a trusted
+ *        CELLULAR_SMS_TRIGGER, then deletes it regardless (matched or not)
+ *        so the mailbox never fills up.
+ */
+static void handle_one_sms(int index, const char *sender, const char *body, const char *link_status) {
+    if (body_matches_trigger(body)) {
+        bool trusted = (CONFIG_CELLULAR_SMS_TRUSTED_NUMBER[0] == '\0') ||
+                       (strstr(sender, CONFIG_CELLULAR_SMS_TRUSTED_NUMBER) != NULL);
+        if (trusted) {
+            char report[161];
+            build_status_report(report, sizeof(report), link_status);
+            ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
+            esp_modem_send_sms(s_dce, sender, report);
+        } else {
+            ESP_LOGW(TAG, "Ignoring %s SMS from untrusted sender %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
+        }
+    }
+    char del_cmd[24];
+    snprintf(del_cmd, sizeof(del_cmd), "AT+CMGD=%d\r", index);
+    esp_modem_at(s_dce, del_cmd, NULL, 5000);
+}
+
+/**
+ * @brief Splits an AT+CMGL="REC UNREAD" response into (header, body) pairs
+ *        and dispatches each to handle_one_sms().
+ * @note Assumes a single-line message body per entry (true for our short
+ *       "STAT" grammar) -- a multi-line body would desync the parser.
+ */
+static void handle_cmgl_response(char *resp, const char *link_status) {
+    char *saveptr = NULL;
+    char *line = strtok_r(resp, "\r\n", &saveptr);
+    while (line) {
+        int index;
+        char sender[32];
+        if (strncmp(line, "+CMGL:", 6) == 0 && parse_cmgl_header(line, &index, sender, sizeof(sender))) {
+            char *body = strtok_r(NULL, "\r\n", &saveptr);
+            if (body) {
+                handle_one_sms(index, sender, body, link_status);
+            }
+        }
+        line = strtok_r(NULL, "\r\n", &saveptr);
+    }
+}
+
+/**
+ * @brief Checks for, and replies to, a pending status-request SMS.
+ * @param link_status Passed through to build_status_report() -- see its doc
+ *        comment for why this can't just be read live.
+ * @note Assumes the modem is *already* in COMMAND mode with no live PPP
+ *       session to disturb -- free to call from SV_CONNECT (every retry
+ *       attempt already passes through COMMAND mode before dialing) with
+ *       zero additional disruption. Do not call this while a data session
+ *       is actually up; see poll_sms_forced() for that case.
+ */
+static void check_sms(const char *link_status) {
+    esp_err_t txt_err = esp_modem_sms_txt_mode(s_dce, true);
+    esp_err_t cs_err = esp_modem_sms_character_set(s_dce);
+    ESP_LOGI(TAG, "Checking for SMS (txt_mode=%s, charset=%s)...",
+             esp_err_to_name(txt_err), esp_err_to_name(cs_err));
+    char resp[CONFIG_ESP_MODEM_C_API_STR_MAX];
+    if (esp_modem_at_raw(s_dce, "AT+CMGL=\"REC UNREAD\"\r", resp, "OK", "ERROR", 10000) == ESP_OK) {
+        ESP_LOGI(TAG, "AT+CMGL response: [%s]", resp);
+        handle_cmgl_response(resp, link_status);
+    } else {
+        ESP_LOGW(TAG, "SMS check: AT+CMGL failed");
+    }
+
+    /* Clear every message regardless of status, not just the "REC UNREAD"
+     * ones just handled above -- otherwise old read/sent messages pile up
+     * in the SMS storage until it's full, and the network starts rejecting
+     * new incoming SMS outright (a "+SMS FULL" URC) before they ever reach
+     * "REC UNREAD" for us to see at all. */
+    esp_modem_at(s_dce, "AT+CMGD=1,4\r", NULL, 5000);
+}
+
+/**
+ * @brief Safety-net variant of check_sms(): forces a *connected* session
+ *        down to COMMAND mode, checks SMS, then redials.
+ *
+ * The primary, disruption-free path is check_sms() from SV_CONNECT, which
+ * runs every time the supervisor is already retrying a broken connection --
+ * exactly when you'd want an SMS backup channel anyway. This forced variant
+ * only exists for the case where the device stays connected indefinitely
+ * and MQTT itself goes silently unresponsive without ever tripping
+ * BIT_MQTT_LOST, so SV_CONNECT is never revisited naturally.
+ *
+ * esp_modem's lightweight "+++"/"ATO" escape (esp_modem_set_command_mode()/
+ * esp_modem_resume_data_mode(), which would pause AT access without
+ * disturbing the live PPP session) isn't actually linkable in this vendored
+ * esp_modem version -- the underlying C++ methods exist, but their C
+ * wrappers are missing from esp_modem_c_api.cpp, in every build
+ * configuration (not just something CONFIG_ESP_MODEM_ENABLE_DEVELOPMENT_MODE
+ * fixes). Falls back here to the same esp_modem_set_mode(COMMAND/DATA)
+ * mechanism SV_CONNECT/reset_modem() already use successfully elsewhere in
+ * this file: a real PPP teardown + ATD*99# redial, not a quiet pause -- and
+ * on first hardware test, that redial did not reliably succeed (see
+ * docs/state_machine.md §12). Keep CELLULAR_SMS_FORCED_CHECK_INTERVAL_MS
+ * long: every trigger risks forcing a real, app-visible reconnect cycle.
+ *
+ * @note Called from supervisor_task() (::SV_MQTT) only when the connection
+ *       has been stable for CELLULAR_SMS_FORCED_CHECK_INTERVAL_MS -- safe to
+ *       block here, nothing else depends on this task in the meantime.
+ */
+static void poll_sms_forced(void) {
+    if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND) != ESP_OK) {
+        ESP_LOGW(TAG, "Forced SMS check: couldn't suspend data mode, skipping this round");
+        return;
+    }
+
+    check_sms("UP"); /* was stable a moment ago, will be again shortly */
+
+    xEventGroupClearBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP);
+    if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_DATA) == ESP_OK) {
+        EventBits_t bits = xEventGroupWaitBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP,
+                                                pdFALSE, pdFALSE,
+                                                pdMS_TO_TICKS(CONFIG_CELLULAR_CONNECT_TIMEOUT_MS));
+        if (bits & BIT_PPP_GOT_IP) {
+            return; /* Reconnected fine. */
+        }
+    }
+    ESP_LOGE(TAG, "Forced SMS check: failed to restore the data connection");
+    xEventGroupSetBits(s_events, BIT_PPP_LOST_IP); /* let the normal wait loop treat this as a real drop */
+}
+
+/**
  * @brief The connection supervisor: owns s_dce/s_netif/s_mqtt end to end.
  *
  * Runs forever on its own task (created by cellular_init()). Spends most of
@@ -279,6 +474,17 @@ static void supervisor_task(void *arg) {
                 vTaskDelay(pdMS_TO_TICKS(5000));
                 break;
             }
+            /* Modems default to command echo ON; the purpose-built esp_modem
+             * helpers (get_signal_quality, etc.) apparently tolerate that
+             * fine, but generic esp_modem_at() calls (used for AT+CMGL, since
+             * there's no typed helper for SMS listing) do not -- without
+             * this, they capture the echoed command itself as "the response"
+             * and return success in ~200ms, never actually seeing the real
+             * OK/data. */
+            esp_err_t echo_err = esp_modem_set_echo(s_dce, false);
+            if (echo_err != ESP_OK) {
+                ESP_LOGW(TAG, "esp_modem_set_echo(false) failed: %s", esp_err_to_name(echo_err));
+            }
             state = SV_CONNECT;
             break;
         }
@@ -297,6 +503,18 @@ static void supervisor_task(void *arg) {
             if (esp_modem_get_network_registration_state(s_dce, &reg_state) == ESP_OK) {
                 ESP_LOGI(TAG, "Network registration state: %d", reg_state);
             }
+
+            /* Free while we're here anyway -- no PPP session up yet to
+             * disturb, and this runs on every retry, i.e. exactly when the
+             * connection is broken and an SMS backup channel matters most. */
+            check_sms("RECONNECTING");
+
+#if CONFIG_CELLULAR_DISABLE_DATA_CONNECTION
+            /* SMS-only test mode: never dial data (so MQTT never starts
+             * either), just stay here re-checking SMS every few seconds. */
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            break;
+#endif
 
             if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_DATA) != ESP_OK) {
                 ESP_LOGE(TAG, "set_mode(DATA) failed");
@@ -323,8 +541,18 @@ static void supervisor_task(void *arg) {
                 state = SV_TEARDOWN;
                 break;
             }
-            xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP,
-                                 pdFALSE, pdFALSE, portMAX_DELAY);
+            while (1) {
+                EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP,
+                                                        pdFALSE, pdFALSE,
+                                                        pdMS_TO_TICKS(CONFIG_CELLULAR_SMS_FORCED_CHECK_INTERVAL_MS));
+                if (bits & (BIT_MQTT_LOST | BIT_PPP_LOST_IP)) {
+                    break;
+                }
+                /* Rare safety net only -- see poll_sms_forced(). The normal,
+                 * disruption-free SMS check happens every retry in
+                 * SV_CONNECT, not here. */
+                poll_sms_forced();
+            }
             ESP_LOGW(TAG, "Connection lost, tearing down");
             state = SV_TEARDOWN;
             break;
