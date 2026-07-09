@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include "esp_log.h"
 
 #include "freertos/FreeRTOS.h"
@@ -53,7 +55,12 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
       char cmd[4] = {0}; char *payload = NULL;
       strncpy(cmd, msg->payload, sizeof(cmd) - 1);
       cmd[sizeof(cmd) - 1] = '\0'; payload = msg->payload + 3; // Skip the command part
-      frame_mngr_cmd_dispatch(cmd, payload);
+      if (strcmp(cmd, "STA") == 0) {
+        // "STA"(T): publish a full system status report instead of a frame command
+        cellular_publish_status();
+      } else {
+        frame_mngr_cmd_dispatch(cmd, payload);
+      }
       }
       break;
     case CELLULAR_EVENT_ERROR:

@@ -120,6 +120,22 @@ esp_err_t cellular_init(const cellular_config_t *config);
  */
 esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos, bool retain);
 
+/**
+ * @brief Builds and publishes the same system status report used for the
+ *        SMS "STAT" reply (frame/loop state, signal quality, registration
+ *        state, 12V-rail presence, frame storage counts) to
+ *        CONFIG_CELLULAR_MQTT_PUB_TOPIC.
+ *
+ * Meant to be triggered by an MQTT command (e.g. "STA", since the MQTT
+ * command grammar only looks at the first 3 bytes anyway), so it can only
+ * be called while MQTT is actually connected -- the report is unconditionally
+ * labeled "LINK=UP" rather than a caller-supplied context, unlike the SMS
+ * variant which can also run mid-reconnect.
+ *
+ * @return Whatever cellular_mqtt_publish() returns.
+ */
+esp_err_t cellular_publish_status(void);
+
 #ifdef __cplusplus
 }
 #endif

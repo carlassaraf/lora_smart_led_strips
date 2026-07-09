@@ -647,3 +647,9 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
     xSemaphoreGive(s_mqtt_lock);
     return err;
 }
+
+esp_err_t cellular_publish_status(void) {
+    char report[161];
+    build_status_report(report, sizeof(report), "UP");
+    return cellular_mqtt_publish(s_config.pub_topic, report, 0, false);
+}
