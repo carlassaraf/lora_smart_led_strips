@@ -3407,7 +3407,7 @@ CONFIG_CELLULAR_SMS_TRIGGER="STAT"
 # default:
 CONFIG_CELLULAR_SMS_TRUSTED_NUMBER=""
 # default:
-CONFIG_CELLULAR_DISABLE_DATA_CONNECTION=n
+# CONFIG_CELLULAR_DISABLE_DATA_CONNECTION is not set
 # end of Cellular Modem (A76XX)
 
 #
@@ -3416,6 +3416,15 @@ CONFIG_CELLULAR_DISABLE_DATA_CONNECTION=n
 # default:
 CONFIG_FRAME_PARTITION_INITIAL_FRAME_COUNT=22
 # end of Frame Partition
+
+#
+# Power Sense (12V rail via current sensor)
+#
+# default:
+CONFIG_POWER_SENSE_ADC_CHANNEL=0
+# default:
+CONFIG_POWER_SENSE_THRESHOLD_MV=1800
+# end of Power Sense (12V rail via current sensor)
 
 #
 # RGB LED Strips

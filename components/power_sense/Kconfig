@@ -1,0 +1,26 @@
+menu "Power Sense (12V rail via current sensor)"
+
+    config POWER_SENSE_ADC_CHANNEL
+        int "ADC1 channel the sensor is wired to"
+        default 0
+        help
+            ADC1 *channel* number, not a GPIO number. Channel 0 = GPIO36
+            (often silkscreened VP/SVP/A0 -- the "AD0" this was built for),
+            channel 3 = GPIO39, channel 6 = GPIO34, channel 7 = GPIO35, etc.
+            Check the ESP32 datasheet's ADC1 channel-to-GPIO table if wiring
+            to something other than GPIO36.
+
+    config POWER_SENSE_THRESHOLD_MV
+        int "Voltage threshold (mV) above which 12V is considered present"
+        default 1800
+        help
+            IMPORTANT: this assumes a voltage divider between the sensor and
+            the ESP32 pin. The sensor's own ~3.6V "12V present" output
+            exceeds the ESP32 ADC's safe/accurate input range (~0-2.5V with
+            12dB attenuation) and is uncomfortably close to the absolute max
+            voltage rating of any GPIO (~3.6V) -- do not wire it directly to
+            the ADC pin. A simple 1:1 resistor divider (e.g. 10k/10k) halves
+            it to ~1.8V present / ~0V absent, which is what this default
+            assumes. Adjust to match whatever divider ratio you actually use.
+
+endmenu
