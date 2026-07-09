@@ -17,8 +17,29 @@ typedef struct {
   void *payload;                /**< Payload associated with the command */
 } frame_cmd_t;
 
+/** @brief Snapshot of frame_mngr's current display/loop state (e.g. for an SMS status report). */
+typedef struct {
+  uint16_t frame_num;       /**< Currently loaded frame number. */
+  uint32_t brightness;      /**< 0-100. */
+  uint32_t blink_ms;        /**< 0 = disabled. */
+  uint32_t rotate_ms;       /**< 0 = disabled. */
+  bool     rotate_reversed; /**< true if rotation direction has been flipped via "INV". */
+  bool     loop_enabled;    /**< true = background random-frame loop active, false = paused by a manual command. */
+} frame_mngr_status_t;
+
 /** @brief Initialize the frame manager, frame storage, and LED strips. */
 void frame_mngr_init(void);
+
+/**
+ * @brief Best-effort snapshot of the current display/loop state.
+ * @param out Destination; unmodified if NULL.
+ * @note Reads frame_mngr_task's state directly from the caller's task, not
+ *       queued through it -- safe since every field is a plain scalar, but
+ *       the result can be a slightly inconsistent snapshot if a command is
+ *       being processed at that exact instant. Fine for a human-readable
+ *       status report; not intended for anything safety-critical.
+ */
+void frame_mngr_get_status(frame_mngr_status_t *out);
 
 /**
  * @brief Handle a command received from the cellular component.

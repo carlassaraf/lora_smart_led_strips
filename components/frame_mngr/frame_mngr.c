@@ -47,6 +47,7 @@ static int64_t       s_blink_toggle_us  = 0;
 static bool          s_blink_on         = true;
 static int64_t       s_rotate_tick_us   = 0;
 static uint16_t      s_rotate_offset    = 0; /**< In LEDs, 0..RGB_STRIP_LED_COUNT-1. */
+static int8_t        s_rotate_dir       = 1; /**< +1 or -1; flipped by "INV". */
 
 /** Disconnected-indicator overlay: a pure render-time substitution (solid yellow
  *  blink) that replaces whatever s_current_frame/loop/pause state would otherwise
@@ -66,6 +67,7 @@ static void handle_frame_cmd(const char *payload);
 static void handle_brightness_cmd(const char *payload);
 static void handle_blink_cmd(const char *payload);
 static void handle_rotate_cmd(const char *payload);
+static void handle_invert_cmd(const char *payload);
 static void handle_resume_cmd(const char *payload);
 static void handle_link_up_cmd(const char *payload);
 static void handle_link_down_cmd(const char *payload);
@@ -92,6 +94,7 @@ static const struct {
   {"BRI", handle_brightness_cmd},
   {"BLK", handle_blink_cmd},
   {"ROT", handle_rotate_cmd},
+  {"INV", handle_invert_cmd},
   {"AUT", handle_resume_cmd},
   {"CON", handle_link_up_cmd},
   {"DIS", handle_link_down_cmd},
@@ -124,6 +127,16 @@ void frame_mngr_set_link_up(void) {
 
 void frame_mngr_set_link_down(void) {
   send_cmd("DIS", NULL);
+}
+
+void frame_mngr_get_status(frame_mngr_status_t *out) {
+  if (!out) return;
+  out->frame_num       = (uint16_t)s_current_frame.frame_num;
+  out->brightness      = s_current_frame.frame_brightness;
+  out->blink_ms        = s_current_frame.frame_blink_ms;
+  out->rotate_ms       = s_current_frame.frame_rot_speed_ms;
+  out->rotate_reversed = s_rotate_dir < 0;
+  out->loop_enabled    = s_loop_enabled;
 }
 
 static void frame_mngr_task(void *arg) {
@@ -191,6 +204,13 @@ static void handle_rotate_cmd(const char *payload) {
   s_loop_enabled = false;
 }
 
+/** @brief Reverses the rotation (marquee) direction; takes effect from the current offset onward. */
+static void handle_invert_cmd(const char *payload) {
+  (void)payload;
+  s_rotate_dir = (int8_t)(-s_rotate_dir);
+  s_loop_enabled = false;
+}
+
 /** @brief Resumes the background loop immediately (does not wait for the next 60s tick). */
 static void handle_resume_cmd(const char *payload) {
   (void)payload;
@@ -249,6 +269,7 @@ static void enter_loop_mode_with_frame(uint16_t frame_num) {
   s_current_frame.frame_brightness   = LOOP_DEFAULT_BRIGHTNESS;
   s_frame_switch_us = now_us();
   s_loop_enabled = true;
+  s_rotate_dir = 1;
   reset_render_phase();
 }
 
@@ -328,10 +349,14 @@ static void render_tick(void) {
     s_blink_toggle_us = t;
   }
 
-  // Current frame's own rotation (marquee shift of the pixel buffer).
+  // Current frame's own rotation (marquee shift of the pixel buffer), in
+  // whichever direction "INV" last left it.
   if (s_current_frame.frame_rot_speed_ms > 0 &&
       (t - s_rotate_tick_us) >= (int64_t)s_current_frame.frame_rot_speed_ms * 1000) {
-    s_rotate_offset = (uint16_t)((s_rotate_offset + 1) % RGB_STRIP_LED_COUNT);
+    int32_t next = (int32_t)s_rotate_offset + s_rotate_dir;
+    if (next < 0) next += (int32_t)RGB_STRIP_LED_COUNT;
+    else if (next >= (int32_t)RGB_STRIP_LED_COUNT) next -= (int32_t)RGB_STRIP_LED_COUNT;
+    s_rotate_offset = (uint16_t)next;
     s_rotate_tick_us = t;
   }
 
