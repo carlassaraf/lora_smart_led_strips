@@ -41,9 +41,21 @@ menu "Cellular Modem (A76XX)"
         int "Consecutive connect failures before a modem reset"
         default 3
 
+    config CELLULAR_SUBSCRIBE_TIMEOUT_MS
+        int "Max time to wait for the subscribe ack after MQTT connects (ms)"
+        default 15000
+        help
+            MQTT_EVENT_CONNECTED alone doesn't mean the connection is usable
+            -- the broker still needs to ack the subscribe
+            (MQTT_EVENT_SUBSCRIBED) before CELLULAR_EVENT_READY is posted.
+            If that ack never arrives (broker silently drops the subscribe,
+            flaky connection, etc.), the supervisor treats it as a failed
+            connection attempt and tears down/retries, rather than sitting
+            "connected" but non-functional indefinitely.
+
     config CELLULAR_LOST_EVENT_THRESHOLD
         int "Consecutive connect failures before posting CELLULAR_EVENT_LOST"
-        default 2
+        default 1
         help
             A single dropped connection is often a transient blip that
             reconnects within a few seconds; posting CELLULAR_EVENT_LOST
