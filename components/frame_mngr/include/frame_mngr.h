@@ -59,11 +59,17 @@ void frame_mngr_set_error_callback(frame_mngr_error_cb_t cb);
 void frame_mngr_get_status(frame_mngr_status_t *out);
 
 /**
- * @brief Handle a command received from the cellular component.
+ * @brief Handle a command received from the cellular component (MQTT or SMS).
  * @param cmd The command string (e.g., "FRM", "BRI", "BLK", "ROT").
  * @param payload The payload associated with the command.
+ * @return true if the command was recognized, allowed (not internal-only),
+ *         and had a valid payload -- i.e. it was accepted and queued for
+ *         frame_mngr_task to apply. false if it was rejected (also reported
+ *         via the error callback, see frame_mngr_set_error_callback()).
+ *         Note this only reflects whether the command was accepted, not
+ *         that frame_mngr_task has actually applied it yet.
  */
-void frame_mngr_cmd_dispatch(const char *cmd, const char *payload);
+bool frame_mngr_cmd_dispatch(const char *cmd, const char *payload);
 
 /**
  * @brief Notify the frame manager that the cellular/MQTT link just became

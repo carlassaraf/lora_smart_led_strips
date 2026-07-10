@@ -31,6 +31,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <strings.h>
+#include <ctype.h>
 #include "cellular.h"
 #include "sdkconfig.h"
 #include "esp_log.h"
@@ -348,22 +349,68 @@ static bool body_matches_trigger(const char *body) {
 }
 
 /**
- * @brief Handles one parsed "REC UNREAD" entry: replies if it's a trusted
- *        CELLULAR_SMS_TRIGGER, then deletes it regardless (matched or not)
- *        so the mailbox never fills up.
+ * @brief Parses body as the same "CMD"+payload grammar the MQTT command
+ *        topic uses (first 3 characters are the command, case-insensitive
+ *        since this is typically hand-typed, rest is the payload) and
+ *        replies with a short OK/ERR ack rather than a full status report --
+ *        deliberately terse, unlike build_status_report()'s reply to
+ *        CELLULAR_SMS_TRIGGER, to keep this cheap to send when signal is
+ *        marginal (the exact scenario this backup channel exists for).
+ * @note frame_mngr_cmd_dispatch() applies the same validation and
+ *       internal-only (CON/DIS) rejection either way, so an SMS command
+ *       can't do anything an MQTT command couldn't.
+ */
+static void handle_sms_command(const char *sender, const char *body) {
+    char trimmed[32] = {0};
+    strlcpy(trimmed, body, sizeof(trimmed));
+
+    char *start = trimmed;
+    while (*start == ' ' || *start == '\t') start++;
+    size_t len = strlen(start);
+    while (len > 0 && (start[len - 1] == ' ' || start[len - 1] == '\t' ||
+                        start[len - 1] == '\r' || start[len - 1] == '\n')) {
+        start[--len] = '\0';
+    }
+
+    if (len < 3) {
+        ESP_LOGW(TAG, "SMS command too short: '%s'", start);
+        esp_modem_send_sms(s_dce, sender, "ERR unrecognized command");
+        return;
+    }
+
+    char cmd[4] = {0};
+    memcpy(cmd, start, 3);
+    for (int i = 0; i < 3; i++) {
+        cmd[i] = (char)toupper((unsigned char)cmd[i]);
+    }
+    const char *payload = start + 3;
+
+    bool ok = frame_mngr_cmd_dispatch(cmd, payload);
+    char reply[48];
+    snprintf(reply, sizeof(reply), "%s %s%s%s", ok ? "OK" : "ERR", cmd, payload[0] ? " " : "", payload);
+    ESP_LOGI(TAG, "Replying to SMS command from %s: %s", sender, reply);
+    esp_modem_send_sms(s_dce, sender, reply);
+}
+
+/**
+ * @brief Handles one parsed "REC UNREAD" entry: replies if it's from a
+ *        trusted sender, then deletes it regardless (matched or not) so the
+ *        mailbox never fills up. CELLULAR_SMS_TRIGGER ("STAT") gets the full
+ *        status report; anything else is tried as a command via
+ *        handle_sms_command().
  */
 static void handle_one_sms(int index, const char *sender, const char *body, const char *link_status) {
-    if (body_matches_trigger(body)) {
-        bool trusted = (CONFIG_CELLULAR_SMS_TRUSTED_NUMBER[0] == '\0') ||
-                       (strstr(sender, CONFIG_CELLULAR_SMS_TRUSTED_NUMBER) != NULL);
-        if (trusted) {
-            char report[161];
-            build_status_report(report, sizeof(report), link_status);
-            ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
-            esp_modem_send_sms(s_dce, sender, report);
-        } else {
-            ESP_LOGW(TAG, "Ignoring %s SMS from untrusted sender %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
-        }
+    bool trusted = (CONFIG_CELLULAR_SMS_TRUSTED_NUMBER[0] == '\0') ||
+                   (strstr(sender, CONFIG_CELLULAR_SMS_TRUSTED_NUMBER) != NULL);
+    if (!trusted) {
+        ESP_LOGW(TAG, "Ignoring SMS from untrusted sender %s", sender);
+    } else if (body_matches_trigger(body)) {
+        char report[161];
+        build_status_report(report, sizeof(report), link_status);
+        ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
+        esp_modem_send_sms(s_dce, sender, report);
+    } else {
+        handle_sms_command(sender, body);
     }
     char del_cmd[24];
     snprintf(del_cmd, sizeof(del_cmd), "AT+CMGD=%d\r", index);
