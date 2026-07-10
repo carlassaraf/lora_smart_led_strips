@@ -89,6 +89,7 @@ static void reset_rotation_phase(void);
 static void reset_indicator_phase(void);
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b);
 static bool parse_int_payload(const char *payload, long min, long max, int *out);
+static bool cmd_payload_is_valid(const char *cmd, const char *payload);
 static void report_error(const char *fmt, ...);
 static uint16_t pick_random_frame(void);
 static void load_frame_or_warn(uint16_t frame_num);
@@ -141,12 +142,37 @@ static bool is_internal_only_cmd(const char *cmd) {
   return strcmp(cmd, "CON") == 0 || strcmp(cmd, "DIS") == 0;
 }
 
-void frame_mngr_cmd_dispatch(const char *cmd, const char *payload) {
+/**
+ * @brief Synchronous pre-validation for frame_mngr_cmd_dispatch(), so callers
+ *        (MQTT, SMS) get an immediate accept/reject answer without waiting on
+ *        frame_mngr_task to actually dequeue and apply the command. Mirrors
+ *        the same ranges each handle_*_cmd() applies internally -- kept as
+ *        the single source of truth for what's a legal payload, not a
+ *        separate copy of it.
+ */
+static bool cmd_payload_is_valid(const char *cmd, const char *payload) {
+  int val;
+  if (strcmp(cmd, "FRM") == 0) return parse_int_payload(payload, 1, frame_partition_frame_count(), &val);
+  if (strcmp(cmd, "BRI") == 0) return parse_int_payload(payload, 0, 100, &val);
+  if (strcmp(cmd, "BLK") == 0) return parse_int_payload(payload, 0, CMD_MAX_INTERVAL_MS, &val);
+  if (strcmp(cmd, "ROT") == 0) return parse_int_payload(payload, 0, CMD_MAX_INTERVAL_MS, &val);
+  if (strcmp(cmd, "INV") == 0) return true;
+  if (strcmp(cmd, "AUT") == 0) return true;
+  return false; /* unknown command */
+}
+
+bool frame_mngr_cmd_dispatch(const char *cmd, const char *payload) {
   if (is_internal_only_cmd(cmd)) {
     report_error("Rejected '%s': internal-only, not externally triggerable", cmd);
-    return;
+    return false;
+  }
+  if (!cmd_payload_is_valid(cmd, payload)) {
+    report_error("Rejected '%s' with payload '%s': unknown command or invalid payload",
+                 cmd, payload ? payload : "(null)");
+    return false;
   }
   send_cmd(cmd, payload);
+  return true;
 }
 
 void frame_mngr_set_link_up(void) {
