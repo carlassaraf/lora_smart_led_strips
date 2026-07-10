@@ -250,10 +250,20 @@ static void handle_invert_cmd(const char *payload) {
   s_loop_enabled = false;
 }
 
-/** @brief Resumes the background loop immediately (does not wait for the next 60s tick). */
+/**
+ * @brief Resumes the background loop from whatever frame/brightness/blink/
+ *        rotation a preceding manual command left in place, rather than
+ *        jumping to a new random frame with the loop's own defaults (that's
+ *        what enter_loop_mode() is for -- used instead on a reconnect, see
+ *        resume_from_disconnect()).
+ * @note Delays the next random-frame switch a full LOOP_SWITCH_MS out from
+ *       now, so the current frame stays visible for one full interval
+ *       before the loop starts picking new ones.
+ */
 static void handle_resume_cmd(const char *payload) {
   (void)payload;
-  enter_loop_mode();
+  s_frame_switch_us = now_us();
+  s_loop_enabled = true;
 }
 
 /**
