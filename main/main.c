@@ -73,6 +73,10 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
   switch (id) {
     case CELLULAR_EVENT_READY:
       frame_mngr_set_link_up();
+      // Published every time this fires (including the extra resubscribe caused by
+      // cellular's own "MQTT connected" SMS, see cellular.c) -- cheap and always
+      // accurate, so no need to gate it: this is the signal that commands can be sent.
+      cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, "Connected and ready for commands", 0, false);
       break;
     case CELLULAR_EVENT_LOST:
       frame_mngr_set_link_down();
