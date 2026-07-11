@@ -108,12 +108,28 @@ static bool                     s_notify_reconnect = false;
  *  treating our own scheduled SMS work as an outage. Always consumed
  *  (cleared) the moment SV_TEARDOWN is next reached, whatever the cause. */
 static bool                     s_deliberate_suspend = false;
+/** True once mark_connected() has fired at least once since boot -- gates
+ *  whether a SV_TEARDOWN represents a real, meaningful "connection lost"
+ *  (something that was working stopped working) versus just still trying to
+ *  get online for the first time after a boot/power cycle, which isn't a
+ *  loss of anything and would otherwise send a confusing "Connection lost"
+ *  notification before the device ever connected once. */
+static bool                     s_ever_connected = false;
+/** Sends the one-time "Device booted up" SMS from the first free COMMAND-mode
+ *  window in SV_CONNECT (see check_sms()) rather than at boot itself, since
+ *  the modem isn't guaranteed responsive yet that early. */
+static bool                     s_boot_notified = false;
+/** Set when giving up after CELLULAR_MAX_RESET_CYCLES; consumed (SMS sent)
+ *  from the next SV_CONNECT window rather than immediately -- right after a
+ *  modem reset it's rarely responsive enough yet to actually send anything. */
+static bool                     s_notify_giving_up = false;
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
-    s_failures     = 0;
-    s_reset_cycles = 0;
-    s_lost_posted  = false;
+    s_failures      = 0;
+    s_reset_cycles  = 0;
+    s_lost_posted   = false;
+    s_ever_connected = true;
 }
 
 /**
@@ -419,14 +435,27 @@ static esp_err_t send_sms_ts(const char *number, const char *text) {
  * @brief Sends `text` to both configured notify numbers (best-effort -- an
  *        empty/failed one doesn't block the other). Assumes the modem is
  *        already in COMMAND mode.
+ * @return true if at least one configured number's send actually succeeded,
+ *         or if neither is configured (nothing to do). false means every
+ *         configured send failed -- e.g. the modem isn't registered on the
+ *         network yet (the case right after boot or right after a modem
+ *         reset, before AT+CMGS has anything to work with) -- so a caller
+ *         using this to gate a one-shot notification (see s_boot_notified,
+ *         s_notify_giving_up) knows to retry later rather than silently
+ *         losing the message.
  */
-static void notify_numbers(const char *text) {
+static bool notify_numbers(const char *text) {
+    bool any_configured = false;
+    bool any_ok = false;
     if (CONFIG_CELLULAR_NOTIFY_NUMBER_1[0] != '\0') {
-        send_sms_ts(CONFIG_CELLULAR_NOTIFY_NUMBER_1, text);
+        any_configured = true;
+        if (send_sms_ts(CONFIG_CELLULAR_NOTIFY_NUMBER_1, text) == ESP_OK) any_ok = true;
     }
     if (CONFIG_CELLULAR_NOTIFY_NUMBER_2[0] != '\0') {
-        send_sms_ts(CONFIG_CELLULAR_NOTIFY_NUMBER_2, text);
+        any_configured = true;
+        if (send_sms_ts(CONFIG_CELLULAR_NOTIFY_NUMBER_2, text) == ESP_OK) any_ok = true;
     }
+    return !any_configured || any_ok;
 }
 
 /** @brief Case-insensitive match of a (possibly whitespace-padded) SMS body against CELLULAR_SMS_TRIGGER. */
@@ -740,6 +769,19 @@ static void supervisor_task(void *arg) {
              * connection is broken and an SMS backup channel matters most. */
             check_sms("RECONNECTING");
 
+            /* Only consumed on an actual successful send -- right after boot
+             * (or right after a modem reset, below) the modem is frequently
+             * not registered on the network yet, so an attempt this early
+             * can silently fail; retrying on the next SV_CONNECT pass rather
+             * than giving up after one try is what actually gets these
+             * delivered. */
+            if (!s_boot_notified) {
+                s_boot_notified = notify_numbers("Device booted up");
+            }
+            if (s_notify_giving_up) {
+                s_notify_giving_up = !notify_numbers("Still offline after repeated reconnect/reset attempts, retrying");
+            }
+
 #if CONFIG_CELLULAR_DISABLE_DATA_CONNECTION
             /* SMS-only test mode: never dial data (so MQTT never starts
              * either), just stay here re-checking SMS every few seconds. */
@@ -827,7 +869,7 @@ static void supervisor_task(void *arg) {
 
             s_failures++;
 
-            if (!s_lost_posted && s_failures >= CONFIG_CELLULAR_LOST_EVENT_THRESHOLD) {
+            if (s_ever_connected && !s_lost_posted && s_failures >= CONFIG_CELLULAR_LOST_EVENT_THRESHOLD) {
                 /* Only fires once per run of consecutive failures -- a single
                  * transient blip that reconnects quickly never reaches here. */
                 esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_LOST, NULL, 0, portMAX_DELAY);
@@ -856,6 +898,10 @@ static void supervisor_task(void *arg) {
                 ESP_LOGE(TAG, "Giving up after %d modem reset cycles", s_reset_cycles);
                 esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_ERROR, NULL, 0, portMAX_DELAY);
                 s_reset_cycles = 0;
+                /* s_dce was just destroyed above -- can't send from here.
+                 * Consumed from the next SV_CONNECT window instead, once a
+                 * fresh DCE exists and has had a chance to register. */
+                s_notify_giving_up = true;
                 vTaskDelay(pdMS_TO_TICKS(60000)); /* long backoff before trying the whole thing again */
             }
             state = SV_CREATE_DCE;

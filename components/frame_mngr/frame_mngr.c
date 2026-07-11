@@ -67,6 +67,12 @@ static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 /** Optional sink for command-rejection diagnostics; see frame_mngr_set_error_callback(). */
 static frame_mngr_error_cb_t s_error_cb = NULL;
 
+/** Edge-triggers the rgb_strip_show() failure report in render_tick() below --
+ *  it's called every RENDER_TICK_MS (100ms), so reporting every single
+ *  repeated failure while a fault persists would flood the log topic; only
+ *  the onset of a run of failures is actually new information. */
+static bool s_strip_fault_reported = false;
+
 // Frame manager task prototype
 static void frame_mngr_task(void *arg);
 // Dispatch command handlers
@@ -417,7 +423,7 @@ static void load_frame_or_warn(uint16_t frame_num) {
   if (frame_partition_read(frame_num, s_current_frame.frame_data, sizeof(s_current_frame.frame_data)) == ESP_OK) {
     s_current_frame.frame_num = frame_num;
   } else {
-    ESP_LOGE(TAG, "Failed to read frame %u from partition", (unsigned)frame_num);
+    report_error("Failed to read frame %u from partition", (unsigned)frame_num);
   }
 }
 
@@ -506,6 +512,11 @@ static void render_tick(void) {
 
   esp_err_t err = rgb_strip_show(s_render_buf, sizeof(s_render_buf));
   if (err != ESP_OK) {
-    ESP_LOGW(TAG, "rgb_strip_show failed: %s", esp_err_to_name(err));
+    if (!s_strip_fault_reported) {
+      s_strip_fault_reported = true;
+      report_error("rgb_strip_show failed: %s", esp_err_to_name(err));
+    }
+  } else {
+    s_strip_fault_reported = false;
   }
 }
