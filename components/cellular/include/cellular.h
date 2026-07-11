@@ -13,11 +13,12 @@
  * `my_handler()` receives CELLULAR_EVENT_READY/LOST/ERROR with NULL event
  * data, and CELLULAR_EVENT_MQTT_DATA with a @ref cellular_mqtt_data_t* in
  * `event_data`. That handler always runs on the **default esp_event loop
- * task** — see docs/state_machine.md §4 for why, and §6 for the recommended
- * pattern to keep it non-blocking when driving the LED strips.
+ * task** — see ../../docs/ARCHITECTURE.md §3.1/§3.2 for why, and main.c for
+ * the pattern this project uses to stay non-blocking when driving the LED
+ * strips.
  *
- * @see docs/state_machine.md for the full connection-supervisor FSM diagram,
- *      the cross-task event sequence, and a PPP primer.
+ * @see ../../docs/ARCHITECTURE.md §3 for the full connection-supervisor FSM,
+ *      the cross-task event sequence, and everything else about this component.
  */
 
 #ifndef CELLULAR_H
@@ -105,7 +106,7 @@ esp_err_t cellular_init(const cellular_config_t *config);
  * Thread-safe: may be called from any task, including from your
  * ::CELLULAR_EVENT handler (which runs on the default event-loop task) —
  * internally serialized against the supervisor tearing the MQTT client down
- * mid-publish. See docs/state_machine.md §7 for why that guard exists.
+ * mid-publish. See ../../docs/ARCHITECTURE.md §3.1 for why that guard exists.
  *
  * @param topic   Destination topic, e.g. CONFIG_CELLULAR_MQTT_PUB_TOPIC.
  * @param payload NUL-terminated payload to publish.
@@ -136,6 +137,34 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
  * @return Whatever cellular_mqtt_publish() returns.
  */
 esp_err_t cellular_publish_status(void);
+
+/**
+ * @brief Runtime on/off switch for the PPP/MQTT data connection -- the "NET"
+ *        command's backing implementation, triggerable from either MQTT
+ *        ("NET0"/"NET1" while connected) or SMS ("NET0"/"NET1", picked up on
+ *        the same ~5s cadence as any other SMS command once the device is
+ *        already in the SMS-only holding pattern).
+ *
+ * @param enabled false: stop dialing data entirely and drop any live
+ *        connection immediately -- SMS becomes the only interface. true:
+ *        resume normal operation (picked up within a few seconds).
+ * @return ESP_OK always -- calling with the state it's already in is a no-op.
+ * @note Not persisted across reboots/power cycles -- always defaults back to
+ *       enabled.
+ */
+esp_err_t cellular_set_data_enabled(bool enabled);
+
+/** @brief Current state set by cellular_set_data_enabled(); true (enabled) is the default. */
+bool cellular_data_enabled(void);
+
+/**
+ * @brief Parses a "NET" command payload ("0" or "1") and applies it via
+ *        cellular_set_data_enabled() -- the single place that decides what
+ *        counts as a valid payload, shared by the MQTT ("NET0"/"NET1", see
+ *        main.c) and SMS (handle_sms_command()) dispatch paths.
+ * @return true if the payload was valid and applied, false otherwise.
+ */
+bool cellular_handle_net_cmd(const char *payload);
 
 #ifdef __cplusplus
 }

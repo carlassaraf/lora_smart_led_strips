@@ -93,23 +93,6 @@ menu "Cellular Modem (A76XX)"
         depends on CELLULAR_HAS_RESET_GPIO
         default 4
 
-    config CELLULAR_SMS_FORCED_CHECK_INTERVAL_MS
-        int "Safety-net: force an SMS check even while stably connected, every this many ms"
-        default 3600000
-        help
-            The normal, disruption-free SMS check runs every time the
-            supervisor is already retrying a broken connection (SV_CONNECT
-            passes through COMMAND mode before every dial attempt anyway) --
-            exactly when an SMS backup channel matters most, at zero extra
-            cost. This setting only covers the rarer case where the device
-            stays connected indefinitely and MQTT itself goes silently
-            unresponsive without ever tripping a reconnect: it forces one by
-            tearing down and redialing the PPP session (esp_modem_set_mode
-            COMMAND -> DATA, the same mechanism used to establish the
-            connection in the first place). That's a real, app-visible
-            connection gap each time it fires -- keep this long (default:
-            1 hour).
-
     config CELLULAR_SMS_TRIGGER
         string "SMS body that triggers a status reply"
         default "STAT"

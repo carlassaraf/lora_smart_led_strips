@@ -55,6 +55,7 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "INV") == 0) return "invert rotation direction";
   if (strcmp(cmd, "AUT") == 0) return "resume automatic loop";
   if (strcmp(cmd, "STA") == 0) return "status request";
+  if (strcmp(cmd, "NET") == 0) return "enable/disable data connection";
   return "unknown command";
 }
 
@@ -94,6 +95,15 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
       if (strcmp(cmd, "STA") == 0) {
         // "STA"(T): publish a full system status report instead of a frame command
         cellular_publish_status();
+      } else if (strcmp(cmd, "NET") == 0) {
+        // "NET0"/"NET1": drop/resume the data connection itself -- see cellular_set_data_enabled().
+        // Re-enabling ("NET1") after a lockdown can only ever actually arrive over SMS, since
+        // there's no MQTT to receive it on once disabled -- this branch mainly serves "NET0".
+        if (!cellular_handle_net_cmd(payload)) {
+          char err_msg[64];
+          snprintf(err_msg, sizeof(err_msg), "Rejected NET payload '%s' (must be 0 or 1)", payload[0] ? payload : "(null)");
+          cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, err_msg, 0, false);
+        }
       } else {
         frame_mngr_cmd_dispatch(cmd, payload);
       }
