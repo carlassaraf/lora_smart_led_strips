@@ -41,6 +41,18 @@ menu "Cellular Modem (A76XX)"
         int "Consecutive connect failures before a modem reset"
         default 3
 
+    config CELLULAR_MQTT_KEEPALIVE_S
+        int "MQTT keepalive interval (seconds)"
+        default 15
+        help
+            esp-mqtt's default is 120s, with a PINGREQ sent at roughly half
+            that -- meaning a connection that's silently dead at the
+            transport level (no clean disconnect, just stops responding, as
+            with an unhandled Rx Break) can take on the order of two minutes
+            to actually surface as MQTT_EVENT_DISCONNECTED. Lowering this
+            makes that detection faster at the cost of more frequent
+            keepalive traffic.
+
     config CELLULAR_SUBSCRIBE_TIMEOUT_MS
         int "Max time to wait for the subscribe ack after MQTT connects (ms)"
         default 15000

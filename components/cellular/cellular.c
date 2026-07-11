@@ -190,6 +190,17 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_i
         xEventGroupSetBits(s_events, BIT_MQTT_LOST);
         break;
     case MQTT_EVENT_DATA: {
+        if (event->retain) {
+            /* A retained message is whatever was last published to this
+             * topic, replayed by the broker to every new subscriber -- not
+             * a command anyone actually just sent. Without this, a stray
+             * retained publish (e.g. leftover from manual testing) gets
+             * re-delivered and re-"received" as a command on every single
+             * (re)connect, forever, until someone remembers to clear it on
+             * the broker (publish empty with retain=true). */
+            ESP_LOGI(TAG, "Ignoring retained message on topic %.*s", event->topic_len, event->topic);
+            break;
+        }
         /* Truncate to the fixed-size event payload — matches this project's
          * short command grammar ("BLK:200", "ROT:100", "5", ...). */
         cellular_mqtt_data_t msg = {0};
@@ -217,6 +228,14 @@ static esp_err_t start_mqtt(void) {
     esp_mqtt_client_config_t cfg = {0};
     cfg.broker.address.uri    = s_config.mqtt_uri;
     cfg.credentials.client_id = s_config.client_id;
+    /* Default keepalive is 120s, and esp-mqtt pings at half that (~60s) --
+     * meaning a silently-dead link (e.g. an Rx Break that never gets a
+     * reaction, see docs/state_machine.md) can take on the order of two
+     * minutes to actually surface as MQTT_EVENT_DISCONNECTED. Shortening
+     * this is a much less disruptive way to catch that sooner than reacting
+     * to Rx Break directly (tried and reverted -- forced reconnects far more
+     * often than warranted). */
+    cfg.session.keepalive = CONFIG_CELLULAR_MQTT_KEEPALIVE_S;
     if (s_config.username[0] != '\0') {
         cfg.credentials.username                    = s_config.username;
         cfg.credentials.authentication.password     = s_config.password;
