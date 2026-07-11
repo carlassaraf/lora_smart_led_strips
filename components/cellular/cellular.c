@@ -30,13 +30,18 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <strings.h>
 #include <ctype.h>
+#include <time.h>
 #include "cellular.h"
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_ppp.h"
+#include "esp_netif_sntp.h"
+#include "esp_sntp.h"
+#include "esp_timer.h"
 #include "esp_modem_api.h"
 #include "mqtt_client.h"
 #include "frame_mngr.h"
@@ -91,6 +96,18 @@ static uint8_t                  s_reset_cycles = 0;
  *  of consecutive failures -- guards against re-posting it on every single
  *  TEARDOWN cycle while stuck retrying past CELLULAR_LOST_EVENT_THRESHOLD. */
 static bool                     s_lost_posted  = false;
+/** Set alongside the "connection lost" SMS notification; tells SV_MQTT to
+ *  send the matching "connection restored" notification once it gets back
+ *  there, so the recovered notice only ever follows an actual lost one. */
+static bool                     s_notify_reconnect = false;
+/** Set right before deliberately suspending an active DATA session (SMS
+ *  check/notification via a COMMAND-mode round trip) -- doing that always
+ *  kills the live MQTT/PPP session underneath, so SV_TEARDOWN checks this to
+ *  tell that self-inflicted teardown apart from a real failure: it skips the
+ *  failure counter and CELLULAR_EVENT_LOST/notification entirely rather than
+ *  treating our own scheduled SMS work as an outage. Always consumed
+ *  (cleared) the moment SV_TEARDOWN is next reached, whatever the cause. */
+static bool                     s_deliberate_suspend = false;
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
@@ -336,6 +353,82 @@ static bool parse_cmgl_header(const char *line, int *index, char *sender, size_t
     return true;
 }
 
+/**
+ * @brief True if `known_number` (a full E.164 string, e.g. "+5491131281402")
+ *        could plausibly be `sender`'s number.
+ * @note Matches on just the last 10 digits rather than the whole string --
+ *       carriers inconsistently include the leading "+"/country code, and
+ *       Argentine mobile numbers carry a "9" mobile-access-code digit seen
+ *       to be dropped in the caller-ID field in practice (a number
+ *       configured as "+5491131281402" showing up as sender
+ *       "+541131281402").
+ */
+static bool number_matches(const char *sender, const char *known_number) {
+    size_t len = strlen(known_number);
+    if (len < 10) return false;
+    return strstr(sender, known_number + (len - 10)) != NULL;
+}
+
+/**
+ * @brief True if `sender` is one of the two configured notify numbers, or if
+ *        neither is configured (trust-all default, matching the old
+ *        CELLULAR_SMS_TRUSTED_NUMBER behavior when left blank).
+ */
+static bool is_trusted_sender(const char *sender) {
+    bool any_configured = (CONFIG_CELLULAR_NOTIFY_NUMBER_1[0] != '\0') ||
+                          (CONFIG_CELLULAR_NOTIFY_NUMBER_2[0] != '\0');
+    if (!any_configured) return true;
+    return number_matches(sender, CONFIG_CELLULAR_NOTIFY_NUMBER_1) ||
+           number_matches(sender, CONFIG_CELLULAR_NOTIFY_NUMBER_2);
+}
+
+/**
+ * @brief Writes a compact timestamp prefix (including trailing space) into
+ *        buf: a human-readable local (America/Argentina/Buenos_Aires, fixed
+ *        UTC-3 -- see the TZ set in cellular_init(), no DST rules needed
+ *        since Argentina hasn't observed DST since 2009) datetime once SNTP
+ *        has completed a sync, or a boot-uptime marker (matching ESP_LOG's
+ *        own "(123456)" ms-since-boot convention, so it can still be
+ *        cross-referenced against the serial log) while no wall-clock time
+ *        is available yet.
+ * @note Always reflects the moment this is called -- i.e. when the message
+ *       being built actually happened -- not whenever it's eventually
+ *       delivered/read.
+ */
+static void timestamp_prefix(char *buf, size_t len) {
+    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+        time_t now = time(NULL);
+        struct tm tm_local;
+        localtime_r(&now, &tm_local);
+        strftime(buf, len, "%d/%m/%Y %H:%M:%S ", &tm_local);
+    } else {
+        snprintf(buf, len, "[no time sync, t=%lldms] ", (long long)(esp_timer_get_time() / 1000));
+    }
+}
+
+/** @brief esp_modem_send_sms() wrapper that prefixes the same timestamp used for MQTT logs (see timestamp_prefix()). */
+static esp_err_t send_sms_ts(const char *number, const char *text) {
+    char ts[40];
+    timestamp_prefix(ts, sizeof(ts));
+    char full[220]; /* timestamp_prefix() (<=39 bytes) + the largest SMS reply, build_status_report()'s 161-byte compact status report */
+    snprintf(full, sizeof(full), "%s%s", ts, text);
+    return esp_modem_send_sms(s_dce, number, full);
+}
+
+/**
+ * @brief Sends `text` to both configured notify numbers (best-effort -- an
+ *        empty/failed one doesn't block the other). Assumes the modem is
+ *        already in COMMAND mode.
+ */
+static void notify_numbers(const char *text) {
+    if (CONFIG_CELLULAR_NOTIFY_NUMBER_1[0] != '\0') {
+        send_sms_ts(CONFIG_CELLULAR_NOTIFY_NUMBER_1, text);
+    }
+    if (CONFIG_CELLULAR_NOTIFY_NUMBER_2[0] != '\0') {
+        send_sms_ts(CONFIG_CELLULAR_NOTIFY_NUMBER_2, text);
+    }
+}
+
 /** @brief Case-insensitive match of a (possibly whitespace-padded) SMS body against CELLULAR_SMS_TRIGGER. */
 static bool body_matches_trigger(const char *body) {
     while (*body == ' ' || *body == '\t') body++;
@@ -374,7 +467,7 @@ static void handle_sms_command(const char *sender, const char *body) {
 
     if (len < 3) {
         ESP_LOGW(TAG, "SMS command too short: '%s'", start);
-        esp_modem_send_sms(s_dce, sender, "ERR unrecognized command");
+        send_sms_ts(sender, "ERR unrecognized command");
         return;
     }
 
@@ -389,7 +482,7 @@ static void handle_sms_command(const char *sender, const char *body) {
     char reply[48];
     snprintf(reply, sizeof(reply), "%s %s%s%s", ok ? "OK" : "ERR", cmd, payload[0] ? " " : "", payload);
     ESP_LOGI(TAG, "Replying to SMS command from %s: %s", sender, reply);
-    esp_modem_send_sms(s_dce, sender, reply);
+    send_sms_ts(sender, reply);
 }
 
 /**
@@ -400,15 +493,13 @@ static void handle_sms_command(const char *sender, const char *body) {
  *        handle_sms_command().
  */
 static void handle_one_sms(int index, const char *sender, const char *body, const char *link_status) {
-    bool trusted = (CONFIG_CELLULAR_SMS_TRUSTED_NUMBER[0] == '\0') ||
-                   (strstr(sender, CONFIG_CELLULAR_SMS_TRUSTED_NUMBER) != NULL);
-    if (!trusted) {
+    if (!is_trusted_sender(sender)) {
         ESP_LOGW(TAG, "Ignoring SMS from untrusted sender %s", sender);
     } else if (body_matches_trigger(body)) {
         char report[161];
         build_status_report(report, sizeof(report), link_status);
         ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
-        esp_modem_send_sms(s_dce, sender, report);
+        send_sms_ts(sender, report);
     } else {
         handle_sms_command(sender, body);
     }
@@ -503,6 +594,14 @@ static void poll_sms_forced(void) {
         ESP_LOGW(TAG, "Forced SMS check: couldn't suspend data mode, skipping this round");
         return;
     }
+    /* Suspending the DATA session here is what actually breaks the live
+     * MQTT/PPP session underneath (esp-mqtt's TCP socket doesn't survive a
+     * PPP LCP/IPCP renegotiation, even one that quickly gets the same IP
+     * back) -- flag it so the teardown this triggers, whether from the
+     * restore attempt below failing outright or from MQTT_EVENT_DISCONNECTED
+     * firing moments later, is treated as self-inflicted rather than a real
+     * failure. */
+    s_deliberate_suspend = true;
 
     check_sms("UP"); /* was stable a moment ago, will be again shortly */
 
@@ -512,11 +611,50 @@ static void poll_sms_forced(void) {
                                                 pdFALSE, pdFALSE,
                                                 pdMS_TO_TICKS(CONFIG_CELLULAR_CONNECT_TIMEOUT_MS));
         if (bits & BIT_PPP_GOT_IP) {
-            return; /* Reconnected fine. */
+            return; /* PPP itself recovered fine -- if MQTT's socket didn't survive, SV_TEARDOWN still sees s_deliberate_suspend when BIT_MQTT_LOST arrives. */
         }
     }
     ESP_LOGE(TAG, "Forced SMS check: failed to restore the data connection");
-    xEventGroupSetBits(s_events, BIT_PPP_LOST_IP); /* let the normal wait loop treat this as a real drop */
+    xEventGroupSetBits(s_events, BIT_PPP_LOST_IP); /* let the normal wait loop notice and tear down/redial */
+}
+
+/**
+ * @brief Sends the "connection restored" SMS notification if one is pending
+ *        (see s_notify_reconnect), briefly suspending the just-established
+ *        data session to do so -- same mode-switch poll_sms_forced() uses,
+ *        since a notification can only be sent with the UART in COMMAND
+ *        mode.
+ * @note Called from supervisor_task() (::SV_MQTT), right after the
+ *       subscribe-ack succeeds -- "as close as possible" to actually
+ *       reconnecting. That mode switch always kills the MQTT session it
+ *       just established (a PPP LCP/IPCP renegotiation doesn't leave
+ *       esp-mqtt's TCP socket alive underneath, even when it gets the same
+ *       IP straight back) -- so rather than gamble on detecting whether it
+ *       survived, this unconditionally forces BIT_PPP_LOST_IP so the
+ *       SV_MQTT wait loop tears down and redials cleanly, flagged via
+ *       s_deliberate_suspend so SV_TEARDOWN treats it as expected, not a
+ *       real failure (no failure counted, no CELLULAR_EVENT_LOST, no
+ *       re-arming another notification -- that combination is what caused
+ *       an infinite reconnect loop before this guard existed, since
+ *       CELLULAR_LOST_EVENT_THRESHOLD=1 posted CELLULAR_EVENT_LOST on
+ *       literally every one of these self-inflicted drops).
+ */
+static void notify_reconnect_if_pending(void) {
+    if (!s_notify_reconnect) {
+        return;
+    }
+    s_notify_reconnect = false;
+
+    if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND) != ESP_OK) {
+        ESP_LOGW(TAG, "Reconnect notification: couldn't suspend data mode, skipping");
+        return;
+    }
+    notify_numbers("Connection restored");
+
+    s_deliberate_suspend = true;
+    xEventGroupClearBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP | BIT_MQTT_LOST);
+    esp_modem_set_mode(s_dce, ESP_MODEM_MODE_DATA);
+    xEventGroupSetBits(s_events, BIT_PPP_LOST_IP);
 }
 
 /**
@@ -652,6 +790,8 @@ static void supervisor_task(void *arg) {
                 break;
             }
 
+            notify_reconnect_if_pending();
+
             while (1) {
                 EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP,
                                                         pdFALSE, pdFALSE,
@@ -672,6 +812,19 @@ static void supervisor_task(void *arg) {
         case SV_TEARDOWN: {
             stop_mqtt();
             if (s_dce) esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND);
+
+            if (s_deliberate_suspend) {
+                /* We caused this drop ourselves (poll_sms_forced()'s hourly
+                 * check or notify_reconnect_if_pending()'s SMS) -- not a real
+                 * failure, so don't count it, don't post CELLULAR_EVENT_LOST,
+                 * and don't re-arm another reconnect notification. Just
+                 * redial immediately, same as any other quick retry. */
+                s_deliberate_suspend = false;
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                state = SV_CONNECT;
+                break;
+            }
+
             s_failures++;
 
             if (!s_lost_posted && s_failures >= CONFIG_CELLULAR_LOST_EVENT_THRESHOLD) {
@@ -679,6 +832,12 @@ static void supervisor_task(void *arg) {
                  * transient blip that reconnects quickly never reaches here. */
                 esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_LOST, NULL, 0, portMAX_DELAY);
                 s_lost_posted = true;
+                /* Already in COMMAND mode a couple lines up -- free to send
+                 * from here. Only paired with notify_reconnect_if_pending()
+                 * once we actually get back to SV_MQTT, so a lost SMS always
+                 * has a matching restored one, never orphaned or doubled. */
+                s_notify_reconnect = true;
+                notify_numbers("Connection lost");
             }
 
             if (s_failures < CONFIG_CELLULAR_RECONNECT_MAX_ATTEMPTS) {
@@ -707,6 +866,17 @@ static void supervisor_task(void *arg) {
 }
 
 /**
+ * @brief esp_netif_sntp sync notification -- purely a log line confirming a
+ *        sync actually completed, since timestamp_prefix() otherwise checks
+ *        sntp_get_sync_status() silently with nothing to show if it's
+ *        *never* completing (e.g. the APN filtering outbound UDP/123 while
+ *        still allowing MQTT's TCP traffic through).
+ */
+static void on_sntp_synced(struct timeval *tv) {
+    ESP_LOGI(TAG, "SNTP time synced: %lld", (long long)tv->tv_sec);
+}
+
+/**
  * @brief See cellular.h for the public contract; this side just wires up the
  *        event group, the two esp_event registrations this file owns
  *        (IP_EVENT and NETIF_PPP_STATUS — mqtt_event_handler is registered
@@ -716,6 +886,12 @@ static void supervisor_task(void *arg) {
 esp_err_t cellular_init(const cellular_config_t *config) {
     if (!config) return ESP_ERR_INVALID_ARG;
     memcpy(&s_config, config, sizeof(s_config));
+
+    /* Fixed UTC-3, no DST rules -- Argentina hasn't observed DST since 2009.
+     * Purely a local libc setting, doesn't depend on connectivity; affects
+     * every localtime_r() call from here on, in particular timestamp_prefix(). */
+    setenv("TZ", "ART3", 1);
+    tzset();
 
     esp_err_t err = esp_netif_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
@@ -730,6 +906,21 @@ esp_err_t cellular_init(const cellular_config_t *config) {
 
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, ip_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, ppp_status_event_handler, NULL));
+
+    /* Started once, up front: SNTP just needs IP connectivity, which it gets
+     * (and keeps re-syncing on, periodically) opportunistically whenever the
+     * PPP link happens to be up, independent of supervisor_task()'s state --
+     * no need to hook this to any particular connect event. wait_for_sync is
+     * false since this must not block cellular_init(); timestamp_prefix()
+     * checks sntp_get_sync_status() whenever a log/SMS line actually needs
+     * one. */
+    esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_CELLULAR_SNTP_SERVER);
+    sntp_cfg.wait_for_sync = false;
+    sntp_cfg.sync_cb = on_sntp_synced;
+    esp_err_t sntp_err = esp_netif_sntp_init(&sntp_cfg);
+    if (sntp_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_netif_sntp_init() failed: %s", esp_err_to_name(sntp_err));
+    }
 
 #if CONFIG_CELLULAR_HAS_RESET_GPIO
     gpio_config_t io_cfg = {
@@ -747,10 +938,15 @@ esp_err_t cellular_init(const cellular_config_t *config) {
 esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos, bool retain) {
     if (!topic || !payload) return ESP_ERR_INVALID_ARG;
 
+    char ts[40];
+    timestamp_prefix(ts, sizeof(ts));
+    char full_payload[300]; /* timestamp_prefix() (<=39 bytes) + the largest log line, cellular_publish_status()'s 256-byte verbose report */
+    snprintf(full_payload, sizeof(full_payload), "%s%s", ts, payload);
+
     esp_err_t err = ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
     if (s_mqtt) {
-        int msg_id = esp_mqtt_client_publish(s_mqtt, topic, payload, 0, qos, retain ? 1 : 0);
+        int msg_id = esp_mqtt_client_publish(s_mqtt, topic, full_payload, 0, qos, retain ? 1 : 0);
         err = (msg_id >= 0) ? ESP_OK : ESP_FAIL;
     }
     xSemaphoreGive(s_mqtt_lock);
