@@ -123,7 +123,7 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
 
 /**
  * @brief Builds and publishes the same system status report used for the
- *        SMS "STAT" reply (frame/loop state, signal quality, registration
+ *        SMS "STA" reply (frame/loop state, signal quality, registration
  *        state, 12V-rail presence, frame storage counts) to
  *        CONFIG_CELLULAR_MQTT_PUB_TOPIC.
  *

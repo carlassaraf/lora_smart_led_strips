@@ -318,7 +318,7 @@ static void reset_modem(void) {
 }
 
 /**
- * @brief Builds the "STAT" SMS reply body: current display/loop state (from
+ * @brief Builds the "STA" SMS reply body: current display/loop state (from
  *        frame_mngr, a deliberate exception to this component otherwise
  *        being topic/content-agnostic -- a status report is inherently
  *        cross-cutting), fresh signal/registration readings (we're already
@@ -561,7 +561,7 @@ static void handle_sms_command(const char *sender, const char *body) {
 /**
  * @brief Handles one parsed "REC UNREAD" entry: replies if it's from a
  *        trusted sender, then deletes it regardless (matched or not) so the
- *        mailbox never fills up. CELLULAR_SMS_TRIGGER ("STAT") gets the full
+ *        mailbox never fills up. CELLULAR_SMS_TRIGGER ("STA") gets the full
  *        status report; anything else is tried as a command via
  *        handle_sms_command().
  */
@@ -585,7 +585,7 @@ static void handle_one_sms(int index, const char *sender, const char *body, cons
  * @brief Splits an AT+CMGL="REC UNREAD" response into (header, body) pairs
  *        and dispatches each to handle_one_sms().
  * @note Assumes a single-line message body per entry (true for our short
- *       "STAT" grammar) -- a multi-line body would desync the parser.
+ *       "STA" grammar) -- a multi-line body would desync the parser.
  */
 static void handle_cmgl_response(char *resp, const char *link_status) {
     char *saveptr = NULL;

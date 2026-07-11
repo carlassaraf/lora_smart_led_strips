@@ -95,9 +95,10 @@ menu "Cellular Modem (A76XX)"
 
     config CELLULAR_SMS_TRIGGER
         string "SMS body that triggers a status reply"
-        default "STAT"
+        default "STA"
         help
             Case-insensitive, matched against the trimmed message body.
+            Same 3-letter command as MQTT's "STA" for consistency.
 
     config CELLULAR_NOTIFY_NUMBER_1
         string "First trusted/notified phone number (E.164, e.g. +5491161644064)"
