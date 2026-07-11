@@ -70,6 +70,7 @@ static const char *TAG = "cellular";
 #define BIT_PPP_LOST_IP     BIT1 /**< Set on IP_EVENT_PPP_LOST_IP. */
 #define BIT_MQTT_LOST       BIT2 /**< Set on MQTT_EVENT_DISCONNECTED. */
 #define BIT_MQTT_SUBSCRIBED BIT3 /**< Set on MQTT_EVENT_SUBSCRIBED -- see SV_MQTT's subscribe-ack timeout. */
+#define BIT_SNTP_SYNCED     BIT4 /**< Set on a completed SNTP sync -- see on_sntp_synced(). */
 /** @} */
 
 /** @brief supervisor_task() states — see ../../docs/ARCHITECTURE.md §3.3 for the transition table. */
@@ -96,10 +97,12 @@ static uint8_t                  s_reset_cycles = 0;
  *  of consecutive failures -- guards against re-posting it on every single
  *  TEARDOWN cycle while stuck retrying past CELLULAR_LOST_EVENT_THRESHOLD. */
 static bool                     s_lost_posted  = false;
-/** Set alongside the "connection lost" SMS notification; tells SV_MQTT to
- *  send the matching "connection restored" notification once it gets back
- *  there, so the recovered notice only ever follows an actual lost one. */
-static bool                     s_notify_reconnect = false;
+/** Gates the "MQTT connected" SMS to once per "online session" -- set true
+ *  once it's actually been sent (see notify_connected_if_pending()), reset
+ *  to false whenever CELLULAR_EVENT_LOST is posted so the *next* connect
+ *  (first time or a recovery -- both look the same from here) sends it
+ *  again. */
+static bool                     s_connected_notified = false;
 /** Set right before deliberately suspending an active DATA session (SMS
  *  check/notification via a COMMAND-mode round trip) -- doing that always
  *  kills the live MQTT/PPP session underneath, so SV_TEARDOWN checks this to
@@ -125,6 +128,22 @@ static bool                     s_boot_notified = false;
 static bool                     s_notify_giving_up = false;
 /** Runtime on/off switch for the data connection -- see cellular_set_data_enabled(). */
 static bool                     s_data_enabled = true;
+/** Set by cellular_set_data_enabled(false); consumed (SMS sent) from
+ *  SV_TEARDOWN's self-inflicted-teardown branch, where the modem has just
+ *  been put back in COMMAND mode -- unlike the boot/giving-up notifications,
+ *  the modem was fully functional moments ago (this isn't a cold start or
+ *  post-reset state), so there's no need to defer/retry this one further. */
+static bool                     s_notify_disabled = false;
+/** Set once (on_sntp_synced()) and never cleared -- sntp_get_sync_status()
+ *  is NOT a persistent "are we synced" flag despite the name: per its own
+ *  doc comment, it reports SNTP_SYNC_STATUS_COMPLETED only momentarily right
+ *  after a sync, then resets to SNTP_SYNC_STATUS_RESET while waiting for the
+ *  *next* periodic resync (CONFIG_LWIP_SNTP_UPDATE_DELAY, 1h default) --
+ *  even though the system clock it already set stays perfectly valid in the
+ *  meantime. Checking that status directly (as an earlier version of this
+ *  file did) made timestamp_prefix() incorrectly flip back to "no time
+ *  sync" once an hour. */
+static bool                     s_time_synced = false;
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
@@ -432,7 +451,7 @@ static bool is_trusted_sender(const char *sender) {
  *       delivered/read.
  */
 static void timestamp_prefix(char *buf, size_t len) {
-    if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+    if (s_time_synced) {
         time_t now = time(NULL);
         struct tm tm_local;
         localtime_r(&now, &tm_local);
@@ -617,13 +636,15 @@ static void check_sms(const char *link_status) {
 }
 
 /**
- * @brief Sends the "connection restored" SMS notification if one is pending
- *        (see s_notify_reconnect), briefly suspending the just-established
- *        data session to do so, since a notification can only be sent with
- *        the UART in COMMAND mode.
+ * @brief Sends the "MQTT connected" SMS once per online session (see
+ *        s_connected_notified), briefly suspending the just-established data
+ *        session to do so, since a notification can only be sent with the
+ *        UART in COMMAND mode.
  * @note Called from supervisor_task() (::SV_MQTT), right after the
  *       subscribe-ack succeeds -- "as close as possible" to actually
- *       reconnecting. That mode switch always kills the MQTT session it
+ *       connecting, whether this is the very first connect after boot or a
+ *       recovery (both look identical from here, and both get the
+ *       notification). That mode switch always kills the MQTT session it
  *       just established (a PPP LCP/IPCP renegotiation doesn't leave
  *       esp-mqtt's TCP socket alive underneath, even when it gets the same
  *       IP straight back) -- so rather than gamble on detecting whether it
@@ -631,22 +652,34 @@ static void check_sms(const char *link_status) {
  *       SV_MQTT wait loop tears down and redials cleanly, flagged via
  *       s_deliberate_suspend so SV_TEARDOWN treats it as expected, not a
  *       real failure (no failure counted, no CELLULAR_EVENT_LOST, no
- *       re-arming another notification -- that combination is what caused
- *       an infinite reconnect loop before this guard existed, since
+ *       re-notifying on the resulting redial -- that combination is what
+ *       caused an infinite reconnect loop before this guard existed, since
  *       CELLULAR_LOST_EVENT_THRESHOLD=1 posted CELLULAR_EVENT_LOST on
- *       literally every one of these self-inflicted drops).
+ *       literally every one of these self-inflicted drops). Only consumed
+ *       (s_connected_notified set true) on an actual successful send, same
+ *       retry-until-success pattern as s_boot_notified.
  */
-static void notify_reconnect_if_pending(void) {
-    if (!s_notify_reconnect) {
+static void notify_connected_if_pending(void) {
+    if (s_connected_notified) {
         return;
     }
-    s_notify_reconnect = false;
+    if (!s_boot_notified) {
+        /* Enforce "Device booted up" arrives first: SMS-sending capability
+         * has been observed to lag behind data/PPP registration on this
+         * network, so without this, "MQTT connected" can otherwise win the
+         * race and arrive at the phone before "Device booted up" does. Skip
+         * for now -- SV_CONNECT retries the boot notification every pass,
+         * and this function gets another chance on the very next connect
+         * (this one still forces its usual self-inflicted reconnect below,
+         * which leads right back through SV_CONNECT). */
+        return;
+    }
 
     if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND) != ESP_OK) {
-        ESP_LOGW(TAG, "Reconnect notification: couldn't suspend data mode, skipping");
+        ESP_LOGW(TAG, "Connected notification: couldn't suspend data mode, skipping");
         return;
     }
-    notify_numbers("Connection restored");
+    s_connected_notified = notify_numbers("MQTT connected");
 
     s_deliberate_suspend = true;
     xEventGroupClearBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP | BIT_MQTT_LOST);
@@ -732,23 +765,26 @@ static void supervisor_task(void *arg) {
                 ESP_LOGI(TAG, "Network registration state: %d", reg_state);
             }
 
-            /* Free while we're here anyway -- no PPP session up yet to
-             * disturb, and this runs on every retry, i.e. exactly when the
-             * connection is broken and an SMS backup channel matters most. */
-            check_sms("RECONNECTING");
-
-            /* Only consumed on an actual successful send -- right after boot
-             * (or right after a modem reset, below) the modem is frequently
-             * not registered on the network yet, so an attempt this early
-             * can silently fail; retrying on the next SV_CONNECT pass rather
-             * than giving up after one try is what actually gets these
-             * delivered. */
+            /* Tried first, before check_sms() below -- that call can block
+             * up to ~10s on its own AT+CMGL timeout when the modem isn't
+             * responsive yet, and right after boot/a modem reset that's
+             * exactly the common case. Sending the notification first gets
+             * it out (once the modem *is* responsive enough) one retry
+             * cycle sooner than it otherwise would. Only consumed on an
+             * actual successful send -- an attempt this early frequently
+             * fails silently (not registered on the network yet), so this
+             * retries on the next SV_CONNECT pass rather than giving up. */
             if (!s_boot_notified) {
                 s_boot_notified = notify_numbers("Device booted up");
             }
             if (s_notify_giving_up) {
                 s_notify_giving_up = !notify_numbers("Still offline after repeated reconnect/reset attempts, retrying");
             }
+
+            /* Free while we're here anyway -- no PPP session up yet to
+             * disturb, and this runs on every retry, i.e. exactly when the
+             * connection is broken and an SMS backup channel matters most. */
+            check_sms("RECONNECTING");
 
             bool data_disabled =
 #if CONFIG_CELLULAR_DISABLE_DATA_CONNECTION
@@ -806,7 +842,30 @@ static void supervisor_task(void *arg) {
                 break;
             }
 
-            notify_reconnect_if_pending();
+            notify_connected_if_pending();
+
+            /* If "MQTT connected" hasn't actually gone out yet (it's held
+             * back until s_boot_notified, see notify_connected_if_pending()),
+             * don't just silently skip it for this entire online session --
+             * keep retrying every 5s until it succeeds, still watching for a
+             * real disconnect throughout. */
+            bool torn_down = false;
+            while (!s_connected_notified) {
+                EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP | BIT_SNTP_SYNCED,
+                                                        pdFALSE, pdFALSE, pdMS_TO_TICKS(5000));
+                if (bits & (BIT_MQTT_LOST | BIT_PPP_LOST_IP)) {
+                    torn_down = true;
+                    break;
+                }
+                if (bits & BIT_SNTP_SYNCED) {
+                    /* Safe to publish from here -- supervisor_task, not the
+                     * lwIP task on_sntp_synced() actually runs on (see its
+                     * warning comment). */
+                    xEventGroupClearBits(s_events, BIT_SNTP_SYNCED);
+                    cellular_mqtt_publish(s_config.pub_topic, "SNTP time synced", 0, false);
+                }
+                notify_connected_if_pending();
+            }
 
             /* Blocks here for as long as the connection stays up -- SMS is
              * only actively checked from SV_CONNECT's free COMMAND-mode
@@ -814,9 +873,17 @@ static void supervisor_task(void *arg) {
              * cellular_set_data_enabled()), not on any timer while stably
              * connected; that forced-hourly-peek approach was dropped since
              * it cost a real, visible reconnect every time just to check for
-             * messages that usually weren't there. */
-            xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP,
-                                 pdFALSE, pdFALSE, portMAX_DELAY);
+             * messages that usually weren't there. Also where a periodic
+             * SNTP resync (see BIT_SNTP_SYNCED) gets logged to MQTT. */
+            while (!torn_down) {
+                EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP | BIT_SNTP_SYNCED,
+                                                        pdFALSE, pdFALSE, portMAX_DELAY);
+                if (bits & (BIT_MQTT_LOST | BIT_PPP_LOST_IP)) {
+                    break;
+                }
+                xEventGroupClearBits(s_events, BIT_SNTP_SYNCED);
+                cellular_mqtt_publish(s_config.pub_topic, "SNTP time synced", 0, false);
+            }
             ESP_LOGW(TAG, "Connection lost, tearing down");
             state = SV_TEARDOWN;
             break;
@@ -827,12 +894,21 @@ static void supervisor_task(void *arg) {
             if (s_dce) esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND);
 
             if (s_deliberate_suspend) {
-                /* We caused this drop ourselves (notify_reconnect_if_pending()'s
+                /* We caused this drop ourselves (notify_connected_if_pending()'s
                  * SMS, or a "NET0" command) -- not a real failure, so don't
-                 * count it, don't post CELLULAR_EVENT_LOST, and don't re-arm
-                 * another reconnect notification. Just redial immediately,
-                 * same as any other quick retry. */
+                 * count it, don't post CELLULAR_EVENT_LOST, and don't reset
+                 * s_connected_notified. Just redial immediately, same as any
+                 * other quick retry. */
                 s_deliberate_suspend = false;
+                if (s_notify_disabled) {
+                    /* Already in COMMAND mode a couple lines up. Data was
+                     * fully functional moments ago (this is a deliberate
+                     * "NET0" lockdown, not a cold start/post-reset state), so
+                     * no need to defer/retry this one the way boot/giving-up
+                     * are. */
+                    s_notify_disabled = false;
+                    notify_numbers("MQTT disabled via NET0. Device now running SMS-only. Text NET1 to reconnect.");
+                }
                 vTaskDelay(pdMS_TO_TICKS(3000));
                 state = SV_CONNECT;
                 break;
@@ -845,11 +921,12 @@ static void supervisor_task(void *arg) {
                  * transient blip that reconnects quickly never reaches here. */
                 esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_LOST, NULL, 0, portMAX_DELAY);
                 s_lost_posted = true;
+                /* A real loss -- the next connect (first time or a recovery,
+                 * indistinguishable from here) should get the "MQTT
+                 * connected" notification again. */
+                s_connected_notified = false;
                 /* Already in COMMAND mode a couple lines up -- free to send
-                 * from here. Only paired with notify_reconnect_if_pending()
-                 * once we actually get back to SV_MQTT, so a lost SMS always
-                 * has a matching restored one, never orphaned or doubled. */
-                s_notify_reconnect = true;
+                 * from here. */
                 notify_numbers("Connection lost");
             }
 
@@ -883,14 +960,27 @@ static void supervisor_task(void *arg) {
 }
 
 /**
- * @brief esp_netif_sntp sync notification -- purely a log line confirming a
- *        sync actually completed, since timestamp_prefix() otherwise checks
- *        sntp_get_sync_status() silently with nothing to show if it's
- *        *never* completing (e.g. the APN filtering outbound UDP/123 while
- *        still allowing MQTT's TCP traffic through).
+ * @brief esp_netif_sntp sync notification.
+ *
+ * @warning Runs on **lwIP's own TCP/IP task** (sntp_sync_time() is invoked
+ *          via tcpip_callback()), not supervisor_task -- that task's stack
+ *          is sized for lwIP's own needs, not for calling deep into
+ *          esp-mqtt's client code. An earlier version of this function
+ *          called cellular_mqtt_publish() directly from here (~340 bytes of
+ *          stack-resident buffers, plus esp_mqtt_client_publish()'s own
+ *          frame-serialization stack use on top) and reliably crashed shortly
+ *          after with an assert deep in an unrelated FreeRTOS queue -- the
+ *          classic signature of a stack overflow corrupting nearby heap
+ *          memory. Keep this callback itself minimal: set s_time_synced
+ *          (the persistent "do we have valid wall-clock time" flag
+ *          timestamp_prefix() checks) and BIT_SNTP_SYNCED, nothing else --
+ *          the actual MQTT publish is done from supervisor_task (a
+ *          comfortably-sized 4096-byte stack), see SV_MQTT.
  */
 static void on_sntp_synced(struct timeval *tv) {
+    s_time_synced = true;
     ESP_LOGI(TAG, "SNTP time synced: %lld", (long long)tv->tv_sec);
+    xEventGroupSetBits(s_events, BIT_SNTP_SYNCED);
 }
 
 /**
@@ -928,9 +1018,9 @@ esp_err_t cellular_init(const cellular_config_t *config) {
      * (and keeps re-syncing on, periodically) opportunistically whenever the
      * PPP link happens to be up, independent of supervisor_task()'s state --
      * no need to hook this to any particular connect event. wait_for_sync is
-     * false since this must not block cellular_init(); timestamp_prefix()
-     * checks sntp_get_sync_status() whenever a log/SMS line actually needs
-     * one. */
+     * false since this must not block cellular_init(); on_sntp_synced() sets
+     * s_time_synced once a sync actually completes, which is what
+     * timestamp_prefix() checks whenever a log/SMS line actually needs one. */
     esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_CELLULAR_SNTP_SERVER);
     sntp_cfg.wait_for_sync = false;
     sntp_cfg.sync_cb = on_sntp_synced;
@@ -988,6 +1078,7 @@ esp_err_t cellular_set_data_enabled(bool enabled) {
          * CELLULAR_EVENT_LOST or sending a "Connection lost" SMS for
          * something that was explicitly asked for. */
         s_deliberate_suspend = true;
+        s_notify_disabled = true;
         xEventGroupSetBits(s_events, BIT_PPP_LOST_IP);
     }
     return ESP_OK;
