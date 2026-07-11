@@ -56,6 +56,9 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "AUT") == 0) return "resume automatic loop";
   if (strcmp(cmd, "STA") == 0) return "status request";
   if (strcmp(cmd, "NET") == 0) return "enable/disable data connection";
+  if (strcmp(cmd, "PPG") == 0) return "enable/disable ping-pong mode";
+  if (strcmp(cmd, "PPC") == 0) return "set ping-pong ball color";
+  if (strcmp(cmd, "PPK") == 0) return "set ping-pong background color";
   return "unknown command";
 }
 
