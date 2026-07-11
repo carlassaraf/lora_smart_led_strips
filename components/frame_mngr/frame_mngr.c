@@ -61,6 +61,9 @@ static bool          s_link_lost_indicator = true;
 static bool          s_indicator_blink_on    = true;
 static int64_t       s_indicator_toggle_us   = 0;
 static int64_t       s_indicator_raised_us   = 0; /**< When the overlay was last raised -- drives DISCONNECTED_FALLBACK_MS. */
+/** True once the link has come up at least once since boot -- gates whether
+ *  a later DIS raises the indicator overlay at all (see handle_link_down_cmd()). */
+static bool          s_ever_linked_up        = false;
 
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 
@@ -299,24 +302,44 @@ static void handle_resume_cmd(const char *payload) {
 }
 
 /**
- * @brief Clears the disconnected-indicator overlay. Only acts if the
- *        overlay was actually raised (a *visible* disconnect happened) --
- *        recovering from one always resumes the loop from CONNECT_FIRST_FRAME,
- *        overriding any earlier pause. A CON that follows a blip too brief to
- *        ever raise the overlay is a no-op, so a paused manual frame survives
- *        reconnects that were never actually shown to the user.
+ * @brief Reacts to the link coming up.
+ *
+ * Two cases:
+ * - The indicator overlay is raised: this is the very first connect since
+ *   boot (or the initial DISCONNECTED_FALLBACK_MS wait never having been
+ *   interrupted) -- clear it with the existing "fresh start" behavior
+ *   (resume_from_disconnect()).
+ * - The indicator was never raised (see handle_link_down_cmd() -- this is a
+ *   reconnect after already having connected once): nothing to lower, so
+ *   just resume the loop from wherever it currently is if it was paused,
+ *   exactly like "AUT" -- a disconnect/reconnect blip should never discard
+ *   a manually-set frame/brightness/blink/rotation or force a jump back to
+ *   CONNECT_FIRST_FRAME. If the loop was already running throughout, do
+ *   nothing at all.
  */
 static void handle_link_up_cmd(const char *payload) {
   (void)payload;
   if (s_link_lost_indicator) {
     resume_from_disconnect();
+  } else if (!s_loop_enabled) {
+    handle_resume_cmd(NULL);
   }
+  s_ever_linked_up = true;
 }
 
-/** @brief Raises the disconnected-indicator overlay; does not touch the loop/pause state. */
+/**
+ * @brief Raises the disconnected-indicator overlay -- but only for the very
+ *        first link-down since boot (still searching for a connection).
+ * @note Later disconnections (s_ever_linked_up already true) are
+ *       deliberately *not* shown visually -- they're reported via SMS/MQTT
+ *       text instead (see cellular.c's notifications) -- so a run of quick
+ *       reconnects isn't visually disruptive with a repeated yellow blink.
+ */
 static void handle_link_down_cmd(const char *payload) {
   (void)payload;
-  raise_indicator();
+  if (!s_ever_linked_up) {
+    raise_indicator();
+  }
 }
 
 /**
