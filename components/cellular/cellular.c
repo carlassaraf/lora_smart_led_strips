@@ -47,6 +47,7 @@
 #include "frame_mngr.h"
 #include "frame_partition.h"
 #include "power_sense.h"
+#include "led_indicator.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -350,13 +351,14 @@ static void build_status_report(char *buf, size_t buf_size, const char *link_sta
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "LINK=%s RSSI=%d REG=%d\n"
-             "12V=%s\n"
+             "12V=%s LED=%s\n"
              "FRAMES=%u/%u",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
              link_status, rssi, reg_state,
              power_sense_12v_present() ? "PRESENT" : "ABSENT",
+             led_indicator_get_state() ? "ON" : "OFF",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
@@ -387,13 +389,14 @@ static void build_status_report_verbose(char *buf, size_t buf_size, const char *
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
              "Link: %s. Signal RSSI %d, registration: %s.\n"
-             "12V rail: %s.\n"
+             "12V rail: %s. LED indicator: %s.\n"
              "Frames stored: %u of %u.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "automatic loop" : "manual (paused)",
              link_status, rssi, reg_state_description(reg_state),
              power_sense_12v_present() ? "present" : "absent",
+             led_indicator_get_state() ? "on" : "off",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
@@ -553,11 +556,18 @@ static void handle_sms_command(const char *sender, const char *body) {
     const char *payload = start + 3;
 
     /* "NET" toggles the data connection itself (see cellular_set_data_enabled())
-     * rather than being a frame_mngr command -- most relevant here since
-     * enabling it back ("NET1") after a deliberate lockdown can only ever
-     * arrive over SMS. */
-    bool ok = (strcmp(cmd, "NET") == 0) ? cellular_handle_net_cmd(payload)
-                                         : frame_mngr_cmd_dispatch(cmd, payload);
+     * and "OUT" toggles the status LED (see led_indicator_handle_cmd()) --
+     * neither is a frame_mngr command, so both are special-cased here the
+     * same way main.c special-cases them for the MQTT path. Re-enabling NET
+     * ("NET1") after a deliberate lockdown can only ever arrive over SMS. */
+    bool ok;
+    if (strcmp(cmd, "NET") == 0) {
+        ok = cellular_handle_net_cmd(payload);
+    } else if (strcmp(cmd, "OUT") == 0) {
+        ok = led_indicator_handle_cmd(payload);
+    } else {
+        ok = frame_mngr_cmd_dispatch(cmd, payload);
+    }
     char reply[48];
     snprintf(reply, sizeof(reply), "%s %s%s%s", ok ? "OK" : "ERR", cmd, payload[0] ? " " : "", payload);
     ESP_LOGI(TAG, "Replying to SMS command from %s: %s", sender, reply);
