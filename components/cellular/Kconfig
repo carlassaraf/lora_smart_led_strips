@@ -41,6 +41,18 @@ menu "Cellular Modem (A76XX)"
         int "Consecutive connect failures before a modem reset"
         default 3
 
+    config CELLULAR_MQTT_KEEPALIVE_S
+        int "MQTT keepalive interval (seconds)"
+        default 15
+        help
+            esp-mqtt's default is 120s, with a PINGREQ sent at roughly half
+            that -- meaning a connection that's silently dead at the
+            transport level (no clean disconnect, just stops responding, as
+            with an unhandled Rx Break) can take on the order of two minutes
+            to actually surface as MQTT_EVENT_DISCONNECTED. Lowering this
+            makes that detection faster at the cost of more frequent
+            keepalive traffic.
+
     config CELLULAR_SUBSCRIBE_TIMEOUT_MS
         int "Max time to wait for the subscribe ack after MQTT connects (ms)"
         default 15000
@@ -81,39 +93,42 @@ menu "Cellular Modem (A76XX)"
         depends on CELLULAR_HAS_RESET_GPIO
         default 4
 
-    config CELLULAR_SMS_FORCED_CHECK_INTERVAL_MS
-        int "Safety-net: force an SMS check even while stably connected, every this many ms"
-        default 3600000
-        help
-            The normal, disruption-free SMS check runs every time the
-            supervisor is already retrying a broken connection (SV_CONNECT
-            passes through COMMAND mode before every dial attempt anyway) --
-            exactly when an SMS backup channel matters most, at zero extra
-            cost. This setting only covers the rarer case where the device
-            stays connected indefinitely and MQTT itself goes silently
-            unresponsive without ever tripping a reconnect: it forces one by
-            tearing down and redialing the PPP session (esp_modem_set_mode
-            COMMAND -> DATA, the same mechanism used to establish the
-            connection in the first place). That's a real, app-visible
-            connection gap each time it fires -- keep this long (default:
-            1 hour).
-
     config CELLULAR_SMS_TRIGGER
         string "SMS body that triggers a status reply"
-        default "STAT"
+        default "STA"
         help
             Case-insensitive, matched against the trimmed message body.
+            Same 3-letter command as MQTT's "STA" for consistency.
 
-    config CELLULAR_SMS_TRUSTED_NUMBER
-        string "Only reply to SMS from this number (blank = reply to anyone)"
-        default ""
+    config CELLULAR_NOTIFY_NUMBER_1
+        string "First trusted/notified phone number (E.164, e.g. +5491161644064)"
+        default "+5491161644064"
         help
-            Simple substring match against the sender field AT+CMGL reports
-            (format varies by carrier -- may or may not include "+"/country
-            code), not strict equality. Leaving this blank means *any*
-            sender who texts CELLULAR_SMS_TRIGGER gets a full system status
-            reply; strongly recommended to set this once you've confirmed
-            the exact format your carrier reports for your own number.
+            Dual purpose: (1) the only numbers allowed to send SMS commands
+            or status requests -- matched as a substring against the last 10
+            digits of the sender field AT+CMGL reports, not strict equality,
+            since carriers inconsistently include the leading "+"/country
+            code/Argentine mobile "9" digit; (2) one of the two destinations
+            for the automatic "connection lost"/"connection restored" SMS
+            notifications. Leave both this and CELLULAR_NOTIFY_NUMBER_2
+            blank to disable the trusted-sender restriction (reply to
+            anyone) and skip the connection notifications entirely.
+
+    config CELLULAR_NOTIFY_NUMBER_2
+        string "Second trusted/notified phone number (E.164, e.g. +5491131281402)"
+        default "+5491131281402"
+        help
+            See CELLULAR_NOTIFY_NUMBER_1 -- same dual purpose, second number.
+
+    config CELLULAR_SNTP_SERVER
+        string "NTP server for timestamping MQTT/SMS log lines"
+        default "pool.ntp.org"
+        help
+            Started once at boot, opportunistically syncing whenever the PPP
+            link happens to be up. Every MQTT log publish and SMS reply/
+            notification is prefixed with the current UTC time once synced,
+            or a boot-uptime marker (matching the serial log's own
+            "(123456)" ms-since-boot format) if a sync hasn't completed yet.
 
     config CELLULAR_DISABLE_DATA_CONNECTION
         bool "Disable the PPP/MQTT data connection (SMS-only test mode)"

@@ -55,6 +55,10 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "INV") == 0) return "invert rotation direction";
   if (strcmp(cmd, "AUT") == 0) return "resume automatic loop";
   if (strcmp(cmd, "STA") == 0) return "status request";
+  if (strcmp(cmd, "NET") == 0) return "enable/disable data connection";
+  if (strcmp(cmd, "PPG") == 0) return "enable/disable ping-pong mode";
+  if (strcmp(cmd, "PPC") == 0) return "set ping-pong ball color";
+  if (strcmp(cmd, "PPK") == 0) return "set ping-pong background color";
   return "unknown command";
 }
 
@@ -72,6 +76,10 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
   switch (id) {
     case CELLULAR_EVENT_READY:
       frame_mngr_set_link_up();
+      // Published every time this fires (including the extra resubscribe caused by
+      // cellular's own "MQTT connected" SMS, see cellular.c) -- cheap and always
+      // accurate, so no need to gate it: this is the signal that commands can be sent.
+      cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, "Connected and ready for commands", 0, false);
       break;
     case CELLULAR_EVENT_LOST:
       frame_mngr_set_link_down();
@@ -94,6 +102,15 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
       if (strcmp(cmd, "STA") == 0) {
         // "STA"(T): publish a full system status report instead of a frame command
         cellular_publish_status();
+      } else if (strcmp(cmd, "NET") == 0) {
+        // "NET0"/"NET1": drop/resume the data connection itself -- see cellular_set_data_enabled().
+        // Re-enabling ("NET1") after a lockdown can only ever actually arrive over SMS, since
+        // there's no MQTT to receive it on once disabled -- this branch mainly serves "NET0".
+        if (!cellular_handle_net_cmd(payload)) {
+          char err_msg[64];
+          snprintf(err_msg, sizeof(err_msg), "Rejected NET payload '%s' (must be 0 or 1)", payload[0] ? payload : "(null)");
+          cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, err_msg, 0, false);
+        }
       } else {
         frame_mngr_cmd_dispatch(cmd, payload);
       }

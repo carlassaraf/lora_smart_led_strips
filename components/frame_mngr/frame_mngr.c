@@ -33,6 +33,14 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
 #define CMD_MAX_INTERVAL_MS       3600000U /**< Sanity ceiling for BLK/ROT payloads (1h) -- not a technical limit, just a bound against garbage/absurd values. */
 /** @} */
 
+/** @name Ping-pong mode defaults
+ * @{
+ */
+#define PINGPONG_BALL_SIZE       3U        /**< Pixels wide -- fixed, not currently a separate command. */
+#define PINGPONG_DEFAULT_STEP_MS 100U      /**< Fallback step interval if ROT is currently 0 when "PPG1" is issued -- a 0 interval would just freeze the ball. */
+#define PINGPONG_MAX_COLOR       0xFFFFFFU /**< Max PPC/PPK payload -- packed 24-bit RGB (0xRRGGBB). */
+/** @} */
+
 // Current frame structure -- base pattern + blink/brightness/rotation settings.
 // Only ever touched from frame_mngr_task, so it needs no lock.
 static frame_t s_current_frame = {0};
@@ -61,11 +69,35 @@ static bool          s_link_lost_indicator = true;
 static bool          s_indicator_blink_on    = true;
 static int64_t       s_indicator_toggle_us   = 0;
 static int64_t       s_indicator_raised_us   = 0; /**< When the overlay was last raised -- drives DISCONNECTED_FALLBACK_MS. */
+/** True once the link has come up at least once since boot -- gates whether
+ *  a later DIS raises the indicator overlay at all (see handle_link_down_cmd()). */
+static bool          s_ever_linked_up        = false;
+
+/** Ping-pong mode: a few pixels bouncing back and forth, instead of showing
+ *  s_current_frame. A render-time substitution like the indicator overlay --
+ *  never touches s_current_frame.frame_data, so turning it off (PPG0) just
+ *  reveals whatever was already there, no save/restore needed. Reuses
+ *  s_current_frame's own brightness/blink/rotation-speed fields (BRI/BLK/ROT
+ *  apply to it exactly as they do to a stored frame) rather than inventing
+ *  ping-pong-specific ones. Mutually exclusive with the loop, same as any
+ *  other manual command; cleared by "AUT" (see handle_resume_cmd()). */
+static bool          s_pingpong_enabled    = false;
+static uint16_t      s_pingpong_pos        = 0; /**< Leftmost lit pixel, 0..RGB_STRIP_LED_COUNT-PINGPONG_BALL_SIZE. */
+static int8_t        s_pingpong_dir        = 1; /**< +1 or -1; bounces (doesn't wrap) at either end. */
+static int64_t       s_pingpong_tick_us    = 0;
+static uint32_t      s_pingpong_ball_color = 0xFFFFFFU; /**< Packed 0xRRGGBB, default white. Set by "PPC". */
+static uint32_t      s_pingpong_bg_color   = 0x000000U; /**< Packed 0xRRGGBB, default black/off. Set by "PPK". */
 
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 
 /** Optional sink for command-rejection diagnostics; see frame_mngr_set_error_callback(). */
 static frame_mngr_error_cb_t s_error_cb = NULL;
+
+/** Edge-triggers the rgb_strip_show() failure report in render_tick() below --
+ *  it's called every RENDER_TICK_MS (100ms), so reporting every single
+ *  repeated failure while a fault persists would flood the log topic; only
+ *  the onset of a run of failures is actually new information. */
+static bool s_strip_fault_reported = false;
 
 // Frame manager task prototype
 static void frame_mngr_task(void *arg);
@@ -78,6 +110,9 @@ static void handle_invert_cmd(const char *payload);
 static void handle_resume_cmd(const char *payload);
 static void handle_link_up_cmd(const char *payload);
 static void handle_link_down_cmd(const char *payload);
+static void handle_pingpong_enable_cmd(const char *payload);
+static void handle_pingpong_ball_color_cmd(const char *payload);
+static void handle_pingpong_bg_color_cmd(const char *payload);
 // Render/loop helpers
 static void render_tick(void);
 static void enter_loop_mode(void);
@@ -88,6 +123,8 @@ static void reset_render_phase(void);
 static void reset_rotation_phase(void);
 static void reset_indicator_phase(void);
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b);
+static void fill_pingpong(uint8_t *buf, uint32_t brightness);
+static bool parse_int_payload_base(const char *payload, long min, long max, int base, int *out);
 static bool parse_int_payload(const char *payload, long min, long max, int *out);
 static bool cmd_payload_is_valid(const char *cmd, const char *payload);
 static void report_error(const char *fmt, ...);
@@ -108,6 +145,9 @@ static const struct {
   {"AUT", handle_resume_cmd},
   {"CON", handle_link_up_cmd},
   {"DIS", handle_link_down_cmd},
+  {"PPG", handle_pingpong_enable_cmd},
+  {"PPC", handle_pingpong_ball_color_cmd},
+  {"PPK", handle_pingpong_bg_color_cmd},
 };
 
 void frame_mngr_init(void) {
@@ -158,6 +198,9 @@ static bool cmd_payload_is_valid(const char *cmd, const char *payload) {
   if (strcmp(cmd, "ROT") == 0) return parse_int_payload(payload, 0, CMD_MAX_INTERVAL_MS, &val);
   if (strcmp(cmd, "INV") == 0) return true;
   if (strcmp(cmd, "AUT") == 0) return true;
+  if (strcmp(cmd, "PPG") == 0) return parse_int_payload(payload, 0, 1, &val);
+  if (strcmp(cmd, "PPC") == 0) return parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val);
+  if (strcmp(cmd, "PPK") == 0) return parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val);
   return false; /* unknown command */
 }
 
@@ -281,36 +324,109 @@ static void handle_invert_cmd(const char *payload) {
  *        rotation a preceding manual command left in place, rather than
  *        jumping to a new random frame with the loop's own defaults (that's
  *        what enter_loop_mode() is for -- used instead on a reconnect, see
- *        resume_from_disconnect()).
+ *        resume_from_disconnect()). Also exits ping-pong mode, if active --
+ *        "AUT" means "resume normal automatic operation," which supersedes
+ *        ping-pong the same way it supersedes a paused FRM/BRI/etc frame.
  * @note Delays the next random-frame switch a full LOOP_SWITCH_MS out from
  *       now, so the current frame stays visible for one full interval
  *       before the loop starts picking new ones.
  */
 static void handle_resume_cmd(const char *payload) {
   (void)payload;
+  s_pingpong_enabled = false;
   s_frame_switch_us = now_us();
   s_loop_enabled = true;
 }
 
 /**
- * @brief Clears the disconnected-indicator overlay. Only acts if the
- *        overlay was actually raised (a *visible* disconnect happened) --
- *        recovering from one always resumes the loop from CONNECT_FIRST_FRAME,
- *        overriding any earlier pause. A CON that follows a blip too brief to
- *        ever raise the overlay is a no-op, so a paused manual frame survives
- *        reconnects that were never actually shown to the user.
+ * @brief Reacts to the link coming up.
+ *
+ * Two cases:
+ * - The indicator overlay is raised: this is the very first connect since
+ *   boot (or the initial DISCONNECTED_FALLBACK_MS wait never having been
+ *   interrupted) -- clear it with the existing "fresh start" behavior
+ *   (resume_from_disconnect()).
+ * - The indicator was never raised (see handle_link_down_cmd() -- this is a
+ *   reconnect after already having connected once): nothing to lower, so
+ *   just resume the loop from wherever it currently is if it was paused,
+ *   exactly like "AUT" -- a disconnect/reconnect blip should never discard
+ *   a manually-set frame/brightness/blink/rotation or force a jump back to
+ *   CONNECT_FIRST_FRAME. If the loop was already running throughout, do
+ *   nothing at all. Ping-pong mode is treated the same way: a reconnect
+ *   must not silently turn it off (handle_resume_cmd() -- "AUT" -- is the
+ *   only thing that does), so this only auto-resumes the loop if it was
+ *   paused for an ordinary reason, not because ping-pong is deliberately
+ *   engaged.
  */
 static void handle_link_up_cmd(const char *payload) {
   (void)payload;
   if (s_link_lost_indicator) {
     resume_from_disconnect();
+  } else if (!s_loop_enabled && !s_pingpong_enabled) {
+    handle_resume_cmd(NULL);
+  }
+  s_ever_linked_up = true;
+}
+
+/**
+ * @brief Raises the disconnected-indicator overlay -- but only for the very
+ *        first link-down since boot (still searching for a connection).
+ * @note Later disconnections (s_ever_linked_up already true) are
+ *       deliberately *not* shown visually -- they're reported via SMS/MQTT
+ *       text instead (see cellular.c's notifications) -- so a run of quick
+ *       reconnects isn't visually disruptive with a repeated yellow blink.
+ */
+static void handle_link_down_cmd(const char *payload) {
+  (void)payload;
+  if (!s_ever_linked_up) {
+    raise_indicator();
   }
 }
 
-/** @brief Raises the disconnected-indicator overlay; does not touch the loop/pause state. */
-static void handle_link_down_cmd(const char *payload) {
-  (void)payload;
-  raise_indicator();
+/**
+ * @brief Enables/disables ping-pong mode ("a few pixels bouncing back and
+ *        forth"). Pauses the loop like any other manual command; disabling
+ *        it does *not* auto-resume the loop (matches how turning off a
+ *        static frame doesn't either) -- use "AUT" for that.
+ * @note Speed/brightness/blink are deliberately not separate ping-pong
+ *       settings -- "ROT"/"BRI"/"BLK" apply to it directly, same as they do
+ *       to a stored frame (see fill_pingpong()/render_tick()).
+ */
+static void handle_pingpong_enable_cmd(const char *payload) {
+  int val;
+  if (!parse_int_payload(payload, 0, 1, &val)) {
+    report_error("Rejected PPG payload '%s' (must be 0 or 1)", payload ? payload : "(null)");
+    return;
+  }
+  s_pingpong_enabled = (val != 0);
+  if (s_pingpong_enabled) {
+    s_pingpong_pos = 0;
+    s_pingpong_dir = 1;
+    s_pingpong_tick_us = now_us();
+    s_loop_enabled = false;
+  }
+}
+
+/** @brief Sets the ping-pong ball color (packed 0xRRGGBB, e.g. 16711680 = red). */
+static void handle_pingpong_ball_color_cmd(const char *payload) {
+  int val;
+  if (parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val)) {
+    s_pingpong_ball_color = (uint32_t)val;
+  } else {
+    report_error("Rejected PPC payload '%s' (must be a hex RGB color, e.g. FF0000, 000000-FFFFFF)",
+                 payload ? payload : "(null)");
+  }
+}
+
+/** @brief Sets the ping-pong background color (packed 0xRRGGBB). */
+static void handle_pingpong_bg_color_cmd(const char *payload) {
+  int val;
+  if (parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val)) {
+    s_pingpong_bg_color = (uint32_t)val;
+  } else {
+    report_error("Rejected PPK payload '%s' (must be a hex RGB color, e.g. 0000FF, 000000-FFFFFF)",
+                 payload ? payload : "(null)");
+  }
 }
 
 /**
@@ -321,6 +437,7 @@ static void handle_link_down_cmd(const char *payload) {
  *        elapses without ever reconnecting.
  */
 static void resume_from_disconnect(void) {
+  s_pingpong_enabled = false;
   enter_loop_mode_with_frame(CONNECT_FIRST_FRAME);
   s_link_lost_indicator = false;
 }
@@ -374,26 +491,60 @@ static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b) {
 }
 
 /**
- * @brief Strictly parses a command payload as a base-10 integer in [min, max].
+ * @brief Renders the ping-pong ball: s_pingpong_bg_color everywhere except
+ *        PINGPONG_BALL_SIZE pixels at s_pingpong_pos, which get
+ *        s_pingpong_ball_color, both scaled by brightness (0-100) and
+ *        written in the same B/R/G wire order fill_solid() uses.
+ */
+static void fill_pingpong(uint8_t *buf, uint32_t brightness) {
+  uint8_t bg_r   = (uint8_t)(s_pingpong_bg_color >> 16);
+  uint8_t bg_g   = (uint8_t)(s_pingpong_bg_color >> 8);
+  uint8_t bg_b   = (uint8_t)(s_pingpong_bg_color);
+  uint8_t ball_r = (uint8_t)(s_pingpong_ball_color >> 16);
+  uint8_t ball_g = (uint8_t)(s_pingpong_ball_color >> 8);
+  uint8_t ball_b = (uint8_t)(s_pingpong_ball_color);
+
+  for (size_t i = 0; i < RGB_STRIP_LED_COUNT; ++i) {
+    bool is_ball = (i >= s_pingpong_pos && i < (size_t)s_pingpong_pos + PINGPONG_BALL_SIZE);
+    uint8_t r = is_ball ? ball_r : bg_r;
+    uint8_t g = is_ball ? ball_g : bg_g;
+    uint8_t b = is_ball ? ball_b : bg_b;
+    buf[i * 3 + 0] = (uint8_t)((b * brightness) / 100);
+    buf[i * 3 + 1] = (uint8_t)((r * brightness) / 100);
+    buf[i * 3 + 2] = (uint8_t)((g * brightness) / 100);
+  }
+}
+
+/**
+ * @brief Strictly parses a command payload as an integer in [min, max], in
+ *        the given base (10 for ordinary numeric payloads, 16 for hex color
+ *        payloads -- see PPC/PPK).
  *
  * Unlike atoi() (which silently returns 0 for anything it can't parse,
  * indistinguishable from an explicit "0" payload), this requires the whole
  * payload to be a valid, fully-consumed integer -- garbage, empty, or
  * partially-numeric payloads ("", "abc", "12abc") are all rejected rather
- * than silently coerced into some value.
+ * than silently coerced into some value. Base 16 tolerates an optional
+ * "0x"/"0X" prefix (strtol()'s own behavior) but doesn't require one --
+ * "FF0000" and "0xFF0000" both parse the same.
  *
  * @param out Only written on success.
  * @return true if payload was a valid integer within range.
  */
-static bool parse_int_payload(const char *payload, long min, long max, int *out) {
+static bool parse_int_payload_base(const char *payload, long min, long max, int base, int *out) {
   if (!payload || *payload == '\0') return false;
   char *endptr = NULL;
   errno = 0;
-  long val = strtol(payload, &endptr, 10);
+  long val = strtol(payload, &endptr, base);
   if (endptr == payload || *endptr != '\0' || errno == ERANGE) return false;
   if (val < min || val > max) return false;
   *out = (int)val;
   return true;
+}
+
+/** @brief parse_int_payload_base() in base 10 -- the ordinary case, used by every numeric command except PPC/PPK. */
+static bool parse_int_payload(const char *payload, long min, long max, int *out) {
+  return parse_int_payload_base(payload, min, max, 10, out);
 }
 
 /**
@@ -417,7 +568,7 @@ static void load_frame_or_warn(uint16_t frame_num) {
   if (frame_partition_read(frame_num, s_current_frame.frame_data, sizeof(s_current_frame.frame_data)) == ESP_OK) {
     s_current_frame.frame_num = frame_num;
   } else {
-    ESP_LOGE(TAG, "Failed to read frame %u from partition", (unsigned)frame_num);
+    report_error("Failed to read frame %u from partition", (unsigned)frame_num);
   }
 }
 
@@ -464,10 +615,31 @@ static void render_tick(void) {
     s_blink_toggle_us = t;
   }
 
-  // Current frame's own rotation (marquee shift of the pixel buffer), in
-  // whichever direction "INV" last left it.
-  if (s_current_frame.frame_rot_speed_ms > 0 &&
-      (t - s_rotate_tick_us) >= (int64_t)s_current_frame.frame_rot_speed_ms * 1000) {
+  if (s_pingpong_enabled) {
+    // Ping-pong position: bounces at either end instead of wrapping, unlike
+    // the marquee rotation below. Reuses "ROT"'s own value as the step
+    // interval (falling back to a sane default if it's currently 0, which
+    // would otherwise just freeze the ball) rather than a separate setting.
+    uint32_t interval_ms = s_current_frame.frame_rot_speed_ms > 0
+                                ? s_current_frame.frame_rot_speed_ms
+                                : PINGPONG_DEFAULT_STEP_MS;
+    if ((t - s_pingpong_tick_us) >= (int64_t)interval_ms * 1000) {
+      int32_t max_pos = (int32_t)RGB_STRIP_LED_COUNT - (int32_t)PINGPONG_BALL_SIZE;
+      int32_t next = (int32_t)s_pingpong_pos + s_pingpong_dir;
+      if (next < 0) {
+        next = 0;
+        s_pingpong_dir = 1;
+      } else if (next > max_pos) {
+        next = max_pos;
+        s_pingpong_dir = -1;
+      }
+      s_pingpong_pos = (uint16_t)next;
+      s_pingpong_tick_us = t;
+    }
+  } else if (s_current_frame.frame_rot_speed_ms > 0 &&
+             (t - s_rotate_tick_us) >= (int64_t)s_current_frame.frame_rot_speed_ms * 1000) {
+    // Current frame's own rotation (marquee shift of the pixel buffer), in
+    // whichever direction "INV" last left it.
     int32_t next = (int32_t)s_rotate_offset + s_rotate_dir;
     if (next < 0) next += (int32_t)RGB_STRIP_LED_COUNT;
     else if (next >= (int32_t)RGB_STRIP_LED_COUNT) next -= (int32_t)RGB_STRIP_LED_COUNT;
@@ -494,6 +666,9 @@ static void render_tick(void) {
     }
   } else if (!s_blink_on) {
     memset(s_render_buf, 0, sizeof(s_render_buf));
+  } else if (s_pingpong_enabled) {
+    uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
+    fill_pingpong(s_render_buf, brightness);
   } else {
     uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
     for (size_t i = 0; i < RGB_STRIP_LED_COUNT; ++i) {
@@ -506,6 +681,11 @@ static void render_tick(void) {
 
   esp_err_t err = rgb_strip_show(s_render_buf, sizeof(s_render_buf));
   if (err != ESP_OK) {
-    ESP_LOGW(TAG, "rgb_strip_show failed: %s", esp_err_to_name(err));
+    if (!s_strip_fault_reported) {
+      s_strip_fault_reported = true;
+      report_error("rgb_strip_show failed: %s", esp_err_to_name(err));
+    }
+  } else {
+    s_strip_fault_reported = false;
   }
 }
