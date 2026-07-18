@@ -1,3 +1,17 @@
+config DEVICE_ID
+    string "Device ID"
+    default "COL-02"
+    help
+      Identifies this physical device -- give each device flashed with this
+      firmware a distinct value. Used as both the MQTT client ID (so
+      multiple devices connecting to the same broker don't fight over one
+      client ID and repeatedly kick each other offline -- the MQTT spec has
+      the broker disconnect whichever connection was already using a client
+      ID as soon as a second one connects with the same ID) and as a prefix
+      on every published log line, status report, and SMS reply/notification
+      (so messages from multiple devices sharing the same MQTT topics or
+      trusted SMS numbers can be told apart).
+
 config CELLULAR_APN
     string "APN"
     default "datos.personal.com"
@@ -9,12 +23,6 @@ config CELLULAR_MQTT_URI
     default "mqtt://broker.hivemq.com"
     help
       The URI of the MQTT broker to connect to.
-
-config CELLULAR_MQTT_CLIENT_ID
-    string "MQTT Client ID"
-    default "columna-master"
-    help
-      The client ID to use when connecting to the MQTT broker.
 
 config CELLULAR_MQTT_SUB_TOPIC
     string "MQTT Topic"

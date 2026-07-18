@@ -19,7 +19,7 @@ void app_main(void)
   const cellular_config_t config = {
     .apn        = CONFIG_CELLULAR_APN,
     .mqtt_uri   = CONFIG_CELLULAR_MQTT_URI,
-    .client_id  = CONFIG_CELLULAR_MQTT_CLIENT_ID,
+    .client_id  = CONFIG_DEVICE_ID,
     .sub_topic  = CONFIG_CELLULAR_MQTT_SUB_TOPIC,
     .pub_topic  = CONFIG_CELLULAR_MQTT_PUB_TOPIC,
     .username   = CONFIG_CELLULAR_MQTT_USERNAME,
