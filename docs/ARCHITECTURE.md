@@ -21,7 +21,8 @@ test guide). Everything else under `docs/` is vendor reference material
 | `rgb_strip` | Thin RMT driver: pushes one pixel buffer to 3 GPIOs in lock-step. |
 | `frame_partition` | Flash-backed frame storage: read/write fixed-size frames from a dedicated partition, with the provisioned frame count persisted in NVS. |
 | `power_sense` | Reads a 12V-rail current sensor over ADC, reports present/absent. |
-| `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular` calls, forwards `frame_mngr` error reports back over MQTT. |
+| `led_indicator` | Single-GPIO status LED: on by itself shortly after boot, toggleable via `OUT` (§3.9). |
+| `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular`/`led_indicator` calls, forwards `frame_mngr` error reports back over MQTT. |
 
 ## 2. Boot sequence (`main/main.c`)
 
@@ -141,7 +142,7 @@ input is typically hand-typed.
   (`event->retain`), so a broker-side stale retained publish can never be
   redelivered as a live command on every reconnect again.
 - Every rejection is reported via `frame_mngr`'s error callback, which
-  `main.c` wires to publish back to the MQTT log topic (§3.9) — so a bad
+  `main.c` wires to publish back to the MQTT log topic (§3.10) — so a bad
   command is visible remotely, not just in the serial log.
 
 `frame_mngr_cmd_dispatch()` returns `bool` (accepted/queued vs. rejected),
@@ -157,13 +158,14 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
   as MQTT's, case-insensitive, exact match after trimming) gets the full
   compact status
   report (`build_status_report()` — frame/brightness/blink/rotation/mode,
-  link status, signal, 12V rail, frame counts; kept under 160 chars, a
-  single SMS segment).
+  link status, signal, 12V rail, LED indicator state, frame counts; kept
+  under 160 chars, a single SMS segment).
 - **Commands**: anything else is parsed with the *same* 3-char grammar as
   MQTT (case-insensitive, since SMS is typically hand-typed) and routed
-  through `frame_mngr_cmd_dispatch()` / the `NET` handler — identical
-  validation and internal-only rejection either way, so SMS can't do
-  anything MQTT couldn't. Replies are a terse `OK <CMD> <value>` or
+  through `frame_mngr_cmd_dispatch()` / the `NET` handler / the `OUT`
+  handler (§3.9) — identical validation and internal-only rejection either
+  way, so SMS can't do anything MQTT couldn't. Replies are a terse
+  `OK <CMD> <value>` or
   `ERR <CMD> <value>`, not a full report, to stay cheap to send when signal
   is marginal.
 - **Replies vs. broadcasts**: command acks and the `STA` report
@@ -294,7 +296,26 @@ hit and fixed during development.
   `NET1` via MQTT is moot by construction (no MQTT to receive it on once
   disabled).
 
-### 3.9 MQTT log topic & timestamps
+### 3.9 LED status indicator toggle (`OUT`)
+
+`OUT0`/`OUT1`, via MQTT or SMS, backed by `led_indicator_handle_cmd()` (a new
+`led_indicator` component, structured like `power_sense`: its own
+`led_indicator_init()`/`Kconfig`/`CONFIG_LED_INDICATOR_GPIO`). A single GPIO
+driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
+
+- Turns on by itself `CONFIG_LED_INDICATOR_BOOT_DELAY_MS` (default 5s) after
+  boot, independent of connectivity — a plain "device is alive" signal.
+- `OUT0`/`OUT1` toggle it manually at any time. Validated the same way `NET`
+  is (exact `"0"`/`"1"` payload, rejection reported over the MQTT log topic
+  or via the SMS `ERR` ack) — not routed through `frame_mngr_cmd_dispatch()`
+  since it isn't a `frame_mngr` concern, the same reasoning that keeps `NET`
+  out of that table too.
+- Not persisted — always restarts from the boot-delay behavior above on
+  every reset/power cycle.
+- Current state is included in both `STA` reports (§3.6, §3.10) as
+  `LED=ON`/`OFF` (compact) or "LED indicator: on/off" (verbose).
+
+### 3.10 MQTT log topic & timestamps
 
 `CONFIG_CELLULAR_MQTT_PUB_TOPIC` (default `columna/log`) receives
 human-readable log lines: command-received acks, rejected-command reports,
@@ -511,6 +532,7 @@ divider (see §9) — the firmware was built assuming one would be added.
 | `PPK` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
 | `STA` | none | ✓ | ✓ (exact word) | `cellular` (status report) |
 | `NET` | `0`/`1` | ✓ (real-time for `0`) | ✓ (real-time for `1`) | `cellular` (§3.8) |
+| `OUT` | `0`/`1` | ✓ | ✓ | `led_indicator` (§3.9) |
 | `CON`/`DIS` | none | rejected | rejected | internal only, `cellular` → `frame_mngr` |
 
 Command letters are **case-sensitive over MQTT** (must be exact uppercase,
@@ -560,6 +582,12 @@ dispatch, since it's normally hand-typed) — see §3.5/§3.6.
 - **`power_sense` wired without its resistor divider**: see §7 — the raw
   sensor output is close to the ESP32 ADC pin's absolute maximum rating.
   Works today but is a hardware risk the firmware can't correct in software.
+- **`LED_INDICATOR_GPIO` defaults to GPIO0**, an ESP32 boot-mode strapping
+  pin (§3.9). Kept as-is to match current hardware wiring rather than
+  silently reassigned, but it means the indicator (on by default ~5s after
+  every boot) is now actively driving a pin that must stay high/floating for
+  a normal boot — confirm this is the intended pin before relying on it, or
+  move the LED to a non-strapping GPIO if the wiring allows.
 - **Public, unauthenticated MQTT broker** (`broker.hivemq.com` by default,
   no username/password configured): anyone who knows the topic name can
   publish to it. Payload validation and the `CON`/`DIS` lockout blunt most

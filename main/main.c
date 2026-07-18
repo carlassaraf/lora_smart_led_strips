@@ -9,6 +9,7 @@
 #include "cellular.h"
 #include "frame_mngr.h"
 #include "power_sense.h"
+#include "led_indicator.h"
 
 static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
 static void on_frame_mngr_error(const char *message);
@@ -29,6 +30,7 @@ void app_main(void)
   frame_mngr_set_error_callback(on_frame_mngr_error);
   power_sense_init();
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
+  led_indicator_init();
 }
 
 /**
@@ -59,6 +61,7 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "PPG") == 0) return "enable/disable ping-pong mode";
   if (strcmp(cmd, "PPC") == 0) return "set ping-pong ball color";
   if (strcmp(cmd, "PPK") == 0) return "set ping-pong background color";
+  if (strcmp(cmd, "OUT") == 0) return "set LED output state";
   return "unknown command";
 }
 
@@ -109,6 +112,12 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
         if (!cellular_handle_net_cmd(payload)) {
           char err_msg[64];
           snprintf(err_msg, sizeof(err_msg), "Rejected NET payload '%s' (must be 0 or 1)", payload[0] ? payload : "(null)");
+          cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, err_msg, 0, false);
+        }
+      } else if (strcmp(cmd, "OUT") == 0) {
+        if (!led_indicator_handle_cmd(payload)) {
+          char err_msg[64];
+          snprintf(err_msg, sizeof(err_msg), "Rejected OUT payload '%s' (must be 0 or 1)", payload[0] ? payload : "(null)");
           cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, err_msg, 0, false);
         }
       } else {

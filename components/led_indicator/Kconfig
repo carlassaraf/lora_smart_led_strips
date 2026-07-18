@@ -1,0 +1,25 @@
+menu "LED Indicator"
+
+    config LED_INDICATOR_GPIO
+        int "GPIO used as output to indicate device's activity"
+        range 0 39
+        default 0
+        help
+          GPIO driving the status indicator LED.
+
+          CAUTION: GPIO0/2/5/12/15 are ESP32 boot-mode strapping pins --
+          driving one as a general-purpose output risks interfering with the
+          strapping state sampled on the next reset (GPIO0 in particular must
+          stay high/floating for a normal boot). The default of 0 is kept
+          here to match this hardware's current wiring; confirm that's
+          intentional before relying on it, or move the LED to a
+          non-strapping GPIO if possible.
+
+    config LED_INDICATOR_BOOT_DELAY_MS
+        int "Milliseconds after boot before the indicator turns on by itself"
+        default 5000
+        help
+          Gives a visible "device is alive" signal shortly after power-up,
+          independent of cellular/MQTT connectivity.
+
+endmenu
