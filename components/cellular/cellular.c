@@ -103,6 +103,12 @@ static bool                     s_lost_posted  = false;
  *  (first time or a recovery -- both look the same from here) sends it
  *  again. */
 static bool                     s_connected_notified = false;
+/** Bounds notify_connected_if_pending()'s retries -- every attempt forces a
+ *  reconnect regardless of whether the SMS itself actually sent (see its doc
+ *  comment), so retrying forever would turn a slow/flaky send into an
+ *  unbounded reconnect storm. Reset to 0 alongside s_connected_notified. */
+static uint8_t                  s_connected_notify_attempts = 0;
+#define CONNECTED_NOTIFY_MAX_ATTEMPTS 3U
 /** Set right before deliberately suspending an active DATA session (SMS
  *  check/notification via a COMMAND-mode round trip) -- doing that always
  *  kills the live MQTT/PPP session underneath, so SV_TEARDOWN checks this to
@@ -660,26 +666,41 @@ static void check_sms(const char *link_status) {
  *       retry-until-success pattern as s_boot_notified.
  */
 static void notify_connected_if_pending(void) {
-    if (s_connected_notified) {
+    if (s_boot_notified && s_connected_notified) {
+        /* Nothing left pending -- the common case once both have gone out. */
         return;
     }
-    if (!s_boot_notified) {
-        /* Enforce "Device booted up" arrives first: SMS-sending capability
-         * has been observed to lag behind data/PPP registration on this
-         * network, so without this, "MQTT connected" can otherwise win the
-         * race and arrive at the phone before "Device booted up" does. Skip
-         * for now -- SV_CONNECT retries the boot notification every pass,
-         * and this function gets another chance on the very next connect
-         * (this one still forces its usual self-inflicted reconnect below,
-         * which leads right back through SV_CONNECT). */
+    if (s_connected_notify_attempts >= CONNECTED_NOTIFY_MAX_ATTEMPTS) {
+        /* Gave up forcing more reconnects purely to deliver these -- see
+         * s_connected_notify_attempts. If "Device booted up" is still
+         * pending at this point, it keeps getting free, no-reconnect-cost
+         * retries from SV_CONNECT on every future genuine disconnect/retry
+         * cycle regardless (this shared budget only bounds how many *extra*,
+         * self-inflicted reconnects we're willing to force just for these
+         * SMS). STA/SMS still reports the real connection state on request,
+         * and the MQTT log line doesn't depend on either of these. */
         return;
     }
+    s_connected_notify_attempts++;
 
     if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND) != ESP_OK) {
         ESP_LOGW(TAG, "Connected notification: couldn't suspend data mode, skipping");
         return;
     }
-    s_connected_notified = notify_numbers("MQTT connected");
+    /* Try whichever of the two is still pending -- both share this one
+     * disruptive COMMAND-mode window/reconnect rather than each separately
+     * justifying their own, so this function keeps getting called (up to
+     * CONNECTED_NOTIFY_MAX_ATTEMPTS total) for as long as *either* is still
+     * missing, not just "MQTT connected" specifically (see the top-of-function
+     * check above -- fixed from an earlier version that stopped retrying
+     * entirely the moment s_connected_notified went true, even if
+     * s_boot_notified never had). */
+    if (!s_boot_notified) {
+        s_boot_notified = notify_numbers("Device booted up");
+    }
+    if (!s_connected_notified) {
+        s_connected_notified = notify_numbers("MQTT connected");
+    }
 
     s_deliberate_suspend = true;
     xEventGroupClearBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP | BIT_MQTT_LOST);
@@ -844,13 +865,13 @@ static void supervisor_task(void *arg) {
 
             notify_connected_if_pending();
 
-            /* If "MQTT connected" hasn't actually gone out yet (it's held
-             * back until s_boot_notified, see notify_connected_if_pending()),
-             * don't just silently skip it for this entire online session --
-             * keep retrying every 5s until it succeeds, still watching for a
-             * real disconnect throughout. */
+            /* If either "Device booted up" or "MQTT connected" hasn't
+             * actually gone out yet, don't just silently skip it for this
+             * entire online session -- keep retrying every 5s until both
+             * succeed or CONNECTED_NOTIFY_MAX_ATTEMPTS is reached, still
+             * watching for a real disconnect throughout. */
             bool torn_down = false;
-            while (!s_connected_notified) {
+            while (!(s_boot_notified && s_connected_notified) && s_connected_notify_attempts < CONNECTED_NOTIFY_MAX_ATTEMPTS) {
                 EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP | BIT_SNTP_SYNCED,
                                                         pdFALSE, pdFALSE, pdMS_TO_TICKS(5000));
                 if (bits & (BIT_MQTT_LOST | BIT_PPP_LOST_IP)) {
@@ -923,8 +944,9 @@ static void supervisor_task(void *arg) {
                 s_lost_posted = true;
                 /* A real loss -- the next connect (first time or a recovery,
                  * indistinguishable from here) should get the "MQTT
-                 * connected" notification again. */
+                 * connected" notification again, with a fresh retry budget. */
                 s_connected_notified = false;
+                s_connected_notify_attempts = 0;
                 /* Already in COMMAND mode a couple lines up -- free to send
                  * from here. */
                 notify_numbers("Connection lost");

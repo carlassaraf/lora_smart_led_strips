@@ -1,0 +1,612 @@
+# Columna RGB — Firmware Architecture
+
+ESP-IDF (v6.0-dev) firmware for an ESP32 driving 3 addressable RGB LED strips,
+connected via an A76XX-family (SIM7600-personality) cellular modem, controlled
+over MQTT with an SMS backup channel. This document is the single reference
+for how the system is built, why it's built that way, and what its known
+sharp edges are. Read it alongside the Doxygen comments in each component's
+headers/`.c` files, which go into more line-level detail than reproduced here.
+
+This project has exactly two maintained documents: this one, and
+[`GUIA_PRUEBAS_CLIENTE.md`](GUIA_PRUEBAS_CLIENTE.md) (a Spanish client-facing
+test guide). Everything else under `docs/` is vendor reference material
+(datasheets), not authored documentation.
+
+## 1. Components
+
+| Component | Responsibility |
+|---|---|
+| `cellular` | Owns the modem: PPP bring-up via `esp_modem`, MQTT over it via `esp-mqtt`, the SMS backup channel, connection-state notifications, and time sync. Exposes connectivity as `CELLULAR_EVENT`. |
+| `frame_mngr` | Owns what the LEDs show: the current frame/brightness/blink/rotation, the background "loop" (auto-cycling random frames), the disconnected-indicator overlay, and command validation/dispatch. |
+| `rgb_strip` | Thin RMT driver: pushes one pixel buffer to 3 GPIOs in lock-step. |
+| `frame_partition` | Flash-backed frame storage: read/write fixed-size frames from a dedicated partition, with the provisioned frame count persisted in NVS. |
+| `power_sense` | Reads a 12V-rail current sensor over ADC, reports present/absent. |
+| `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular` calls, forwards `frame_mngr` error reports back over MQTT. |
+
+## 2. Boot sequence (`main/main.c`)
+
+```c
+cellular_init(&config);                        // starts supervisor_task, SNTP
+frame_mngr_init();                             // starts frame_mngr_task
+frame_mngr_set_error_callback(on_frame_mngr_error);
+power_sense_init();
+esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
+```
+
+`frame_mngr_task` starts already showing something sensible: the
+disconnected-indicator overlay is raised and the background loop is primed,
+both before any connectivity exists — see §4.2.
+
+`cellular`'s supervisor task starts independently and drives the modem
+through its own state machine (§3.3); the app only ever finds out about
+connectivity changes via `CELLULAR_EVENT`, dispatched on the default
+esp_event loop task.
+
+## 3. Component: `cellular`
+
+### 3.1 Tasks & concurrency
+
+Four distinct execution contexts touch this component's state — this is the
+single most important thing to understand about it:
+
+| Context | Created by | Runs | Touches |
+|---|---|---|---|
+| `supervisor_task` | `cellular_init()` | The FSM (§3.3) | `s_netif`, `s_dce`, `s_failures`, `s_reset_cycles`, and most of the notification-related flags below |
+| Default event-loop task | ESP-IDF (`esp_event_loop_create_default()`) | `ip_event_handler()`, `ppp_status_event_handler()`, **and every handler the app registers on `CELLULAR_EVENT`** | The event group bits (via `xEventGroupSetBits`); nothing else directly |
+| esp-mqtt's own task | esp-mqtt, inside `esp_mqtt_client_start()` | `mqtt_event_handler()` | `s_mqtt` lifecycle signaling, `mark_connected()`, the event group |
+| Whoever calls `cellular_mqtt_publish()` | N/A — any task | The publish call itself | `s_mqtt` (read-only, under `s_mqtt_lock`) |
+
+`supervisor_task` spends nearly all its time blocked in
+`xEventGroupWaitBits()`. An `EventGroupHandle_t` (not a queue) is used
+specifically because the supervisor routinely needs "wake me on *any* of
+several unrelated signals" (e.g. PPP got IP *or* PPP lost IP *or* a timeout),
+which is exactly what a bitmask wait gives for free across multiple producer
+tasks, without one queue per signal source.
+
+`s_mqtt` (the `esp_mqtt_client_handle_t`) is the one piece of state genuinely
+shared across arbitrary caller tasks (via `cellular_mqtt_publish()`), so it's
+the one thing actually guarded by a mutex (`s_mqtt_lock`) rather than being
+single-task-owned — without it, a publish call reading `s_mqtt` could race a
+concurrent `stop_mqtt()` destroying that exact client object (use-after-free).
+
+### 3.2 Outbound: `CELLULAR_EVENT`
+
+| Event | `event_data` | Posted when | Meaning |
+|---|---|---|---|
+| `CELLULAR_EVENT_READY` | `NULL` | `MQTT_EVENT_SUBSCRIBED` | PPP up, MQTT connected *and* subscribed — fully functional. |
+| `CELLULAR_EVENT_LOST` | `NULL` | Leaving `SV_MQTT` for `SV_TEARDOWN`, only if `s_ever_connected` and past `CELLULAR_LOST_EVENT_THRESHOLD` consecutive failures | A real, working connection stopped working. Debounced against transient blips, and never fires for the initial post-boot connection attempts (see §3.6). |
+| `CELLULAR_EVENT_MQTT_DATA` | `cellular_mqtt_data_t*` | `MQTT_EVENT_DATA`, non-retained messages only | Topic/payload, NUL-terminated, truncated to 31 chars. |
+| `CELLULAR_EVENT_ERROR` | `NULL` | `CELLULAR_MAX_RESET_CYCLES` consecutive modem-reset cycles never reached `SV_MQTT` | Non-fatal; the supervisor keeps retrying with a 60s backoff. Also triggers an SMS notification (§3.6). |
+
+Always dispatched on the default event-loop task via `esp_event_post()`,
+regardless of which internal task triggered it.
+
+### 3.3 Supervisor FSM
+
+4 states: `SV_CREATE_DCE → SV_CONNECT → SV_MQTT → SV_TEARDOWN`, looping.
+
+| State | Does | Advances to `CONNECT`/`MQTT` when | Falls back to `TEARDOWN`/`CREATE_DCE` when |
+|---|---|---|---|
+| `SV_CREATE_DCE` | Builds the PPP netif + DTE/DCE (`esp_modem_new_dev`, SIM7600 personality); disables modem command echo | DCE created → `SV_CONNECT` | Either call fails → log, delay 5s, retry |
+| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); sends any pending boot/giving-up SMS notification; if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
+| `SV_MQTT` | Starts esp-mqtt; waits (bounded) for the subscribe ack; sends a pending "connection restored" notification if one is armed; blocks **indefinitely** until the connection is actually lost | (stays here — `READY`/`MQTT_DATA` are posted from `mqtt_event_handler` without a state change) | `start_mqtt()` failing, no subscribe ack in time, `BIT_MQTT_LOST`, or `BIT_PPP_LOST_IP` → `SV_TEARDOWN` |
+| `SV_TEARDOWN` | Stops MQTT, back to `COMMAND` mode. If this teardown was self-inflicted (§3.7), retries immediately without counting it as a failure. Otherwise increments the failure counter, decides retry-vs-reset (§3.4) | n/a | `s_failures < CELLULAR_RECONNECT_MAX_ATTEMPTS` → retry `SV_CONNECT` (3s delay). Otherwise reset the modem and → `SV_CREATE_DCE` |
+
+### 3.4 Failure handling & modem reset escalation
+
+- `CELLULAR_RECONNECT_MAX_ATTEMPTS` consecutive teardowns (default 3) before
+  the modem itself gets reset (`AT+CRESET`, + an optional GPIO pulse if
+  `CELLULAR_HAS_RESET_GPIO` — disabled on current hardware, see §9).
+- `CELLULAR_MAX_RESET_CYCLES` consecutive reset cycles (default 5) that never
+  reach `SV_MQTT` before giving up: posts `CELLULAR_EVENT_ERROR`, backs off
+  60s, and arms a "still offline" SMS notification (`s_notify_giving_up`) —
+  sent from the *next* `SV_CONNECT` pass rather than immediately, since right
+  after a modem reset it's essentially never responsive enough yet to
+  actually send anything.
+- `CELLULAR_LOST_EVENT_THRESHOLD` (default 1) consecutive failures before
+  `CELLULAR_EVENT_LOST` fires at all — a debounce against reposting on every
+  single retry while stuck reconnecting.
+
+### 3.5 MQTT command grammar & security
+
+Commands arrive on `CONFIG_CELLULAR_MQTT_SUB_TOPIC` (default `columna/led`).
+Grammar: **first 3 characters are the command, the rest is the payload**, no
+separator (`FRM5`, `BRI70`, `BLK200`, `NET0`, ...).
+
+**MQTT commands are case-sensitive** — `main.c` takes the first 3 bytes of
+the payload as-is (no `toupper()`), and every comparison against them
+(`strcmp()` in `main.c` and `frame_mngr`'s dispatch table) is exact. `frm5`
+or `sta` will not match anything and fall through to rejection. Contrast
+with SMS (§3.6), which explicitly uppercases before dispatch, since that
+input is typically hand-typed.
+
+`main.c`'s `on_cellular_event()` special-cases `STA` (status report) and
+`NET` (data-connection toggle, §3.8) itself; everything else is forwarded to
+`frame_mngr_cmd_dispatch()`. That function is the actual security boundary:
+
+- **`CON`/`DIS` are internal-only** — these are how `cellular` itself tells
+  `frame_mngr` about link state (`frame_mngr_set_link_up/down()`); if either
+  arrives as an external command it's rejected outright, never reaching the
+  handler that would otherwise flip the indicator overlay.
+- **Every numeric payload is strictly validated** (`parse_int_payload()`):
+  the whole payload must be a fully-consumed base-10 integer within an
+  explicit range (`FRM`: 1..provisioned frame count; `BRI`: 0..100; `BLK`/
+  `ROT`: 0..3,600,000ms). Unlike `atoi()`, garbage/partial/empty payloads are
+  rejected rather than silently coerced to 0.
+- **Unknown commands are rejected too** (not silently ignored) — this closed
+  a real gap found in testing: a stray *retained* MQTT message (`21`, left
+  over from manual testing) used to be silently dropped by the dispatch
+  loop; now it's an explicit, reported rejection. Retained messages
+  themselves are now filtered even earlier, in `mqtt_event_handler()`
+  (`event->retain`), so a broker-side stale retained publish can never be
+  redelivered as a live command on every reconnect again.
+- Every rejection is reported via `frame_mngr`'s error callback, which
+  `main.c` wires to publish back to the MQTT log topic (§3.9) — so a bad
+  command is visible remotely, not just in the serial log.
+
+`frame_mngr_cmd_dispatch()` returns `bool` (accepted/queued vs. rejected),
+used both for this MQTT-side reporting and for the SMS OK/ERR ack (§3.6).
+
+### 3.6 SMS backup channel
+
+Exists because MQTT (and the whole data connection) can be down for
+extended periods while the modem is still registered and can send/receive
+SMS — this is the intended failure mode it covers, not a redundant nicety.
+
+- **Trigger**: texting `CELLULAR_SMS_TRIGGER` (default `STA`, same command
+  as MQTT's, case-insensitive, exact match after trimming) gets the full
+  compact status
+  report (`build_status_report()` — frame/brightness/blink/rotation/mode,
+  link status, signal, 12V rail, frame counts; kept under 160 chars, a
+  single SMS segment).
+- **Commands**: anything else is parsed with the *same* 3-char grammar as
+  MQTT (case-insensitive, since SMS is typically hand-typed) and routed
+  through `frame_mngr_cmd_dispatch()` / the `NET` handler — identical
+  validation and internal-only rejection either way, so SMS can't do
+  anything MQTT couldn't. Replies are a terse `OK <CMD> <value>` or
+  `ERR <CMD> <value>`, not a full report, to stay cheap to send when signal
+  is marginal.
+- **Replies vs. broadcasts**: command acks and the `STA` report
+  (`send_sms_ts(sender, ...)`) go to whichever number sent the message —
+  never broadcast to the other trusted number. The automatic connection
+  notifications (§3.6 table) are the opposite: always `notify_numbers(...)`,
+  sent to *both* configured numbers regardless of which one (if either)
+  triggered the underlying event.
+- **Trusted senders**: `CELLULAR_NOTIFY_NUMBER_1`/`_2` are the *only* two
+  numbers whose SMS commands/status requests are honored (matched as a
+  substring of the last 10 digits, to tolerate carriers inconsistently
+  including the country code or Argentina's mobile "9" digit in the
+  caller-ID field). Leaving both blank disables the restriction entirely
+  (reply to anyone) — not recommended beyond initial bring-up.
+- **When SMS is actually checked**: only from `SV_CONNECT`'s free
+  command-mode window (every retry attempt, i.e. exactly when disconnected
+  and the backup channel matters) — genuinely free, no live session
+  disturbed. There is *no* periodic check while stably connected anymore
+  (an hourly forced check existed for a while and was removed — see §9);
+  if SMS access is needed while otherwise connected, use `NET0` (§3.8) to
+  deliberately drop the connection first.
+- **Mailbox hygiene**: every check unconditionally deletes all stored SMS
+  (`AT+CMGD=1,4`), not just the ones just handled — otherwise old messages
+  accumulate until the network starts rejecting new ones (`+SMS FULL`)
+  before they're ever seen.
+
+**Connection notifications** — sent to both trusted numbers automatically:
+
+| Event | Text | Sent from | Notes |
+|---|---|---|---|
+| Boot | `Device booted up` | First `SV_CONNECT` pass, tried *before* `check_sms()` | Only consumed once an actual send succeeds — right after boot the modem is frequently not registered yet, so this silently retries on later passes rather than being lost. Tried before `check_sms()` specifically so it isn't delayed behind that call's own ~10s AT+CMGL timeout when the modem isn't responsive yet. |
+| Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | Fires on **every** genuine connect — the first one after boot and every recovery look identical from here, both get it (`s_connected_notified`, reset to false only when `CELLULAR_EVENT_LOST` actually fires). "As close as possible" to actually connecting, at the cost of one extra deliberate PPP blip immediately after (§3.7) — sending it requires briefly leaving DATA mode. |
+| Lost | `Connection lost` | `SV_TEARDOWN`, when `CELLULAR_EVENT_LOST` fires | Gated on `s_ever_connected` (§3.6.1) so it never fires for the initial post-boot connection attempts. |
+| Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Same retry-until-success pattern as the boot notification. |
+
+Separately, `main.c` publishes `Connected and ready for commands` to the MQTT
+log topic on every `CELLULAR_EVENT_READY` (including the extra one caused by
+the "MQTT connected" SMS's self-inflicted reconnect) — cheap and always
+accurate, so it isn't gated by anything; this is the signal that it's safe to
+start sending MQTT commands.
+
+**"MQTT connected" is not the authoritative "still connected right now"
+signal — `Connected and ready for commands` (MQTT) is.** Sending the SMS
+requires leaving DATA mode, which (§3.7/§9) always kills the session that
+was *just* established, whether the send itself succeeds or not — so the
+SMS really means "the broker acked our subscribe a moment ago," not "we're
+connected as you read this." The MQTT log line has none of this cost (no
+mode switch, just a publish on an already-live connection), which is why
+it's the one to trust for "is it actually up right now."
+
+**`notify_connected_if_pending()` handles "Device booted up" and "MQTT
+connected" as a pair, not independently**, because both share the exact
+same cost: a forced reconnect, paid once per call regardless of which of
+the two (or both) actually gets sent that time. It's called once right
+after every successful subscribe, and keeps getting called again every 5s
+(from `SV_MQTT`) as long as **either** is still outstanding, up to
+`CONNECTED_NOTIFY_MAX_ATTEMPTS` (3) total forced reconnects — each attempt
+tries whichever of the two hasn't gone out yet. This went through two
+buggy intermediate designs worth knowing about, since the failure modes
+were subtle:
+
+1. Originally, "MQTT connected" unconditionally *waited* for
+   `s_boot_notified` to be true before attempting anything. Since this
+   function only ever fires once per connect, if the connection then just
+   stayed up (the common case), there was no "next connect" to retry
+   on — a boot notification that lost its race in `SV_CONNECT` (SMS-sending
+   readiness has been observed to lag behind data/PPP registration on a
+   slow cold start) could silently block "MQTT connected" for the rest of
+   the entire online session.
+2. The first fix removed that wait but only stopped retrying once
+   `s_connected_notified` went true — so if "MQTT connected" happened to
+   succeed on the very first attempt while "Device booted up" still hadn't,
+   the retry loop exited immediately and boot lost its one piggyback
+   chance at this shared budget, going quiet for the session too (a
+   regression observed on real hardware: neither SMS arriving at all).
+
+The current version's top-of-function/loop guards both check
+`s_boot_notified && s_connected_notified` (not just one), so the shared
+retry budget keeps being spent on whichever one is still missing. `Connected
+and ready for commands` (MQTT) is unaffected by any of this — it doesn't
+depend on either SMS.
+
+#### 3.6.1 Why "Connection lost" doesn't fire on every boot
+
+`s_ever_connected` is only set true the first time `mark_connected()` runs
+(a genuine `MQTT_EVENT_SUBSCRIBED`). `SV_TEARDOWN` only posts
+`CELLULAR_EVENT_LOST`/sends the "lost" SMS if `s_ever_connected` is already
+true — a device still trying to get online for the first time after a power
+cycle isn't *losing* anything, and used to send a confusing "Connection
+lost" text before it had ever connected once.
+
+### 3.7 Self-inflicted disconnects (`s_deliberate_suspend`)
+
+Two things need to briefly suspend a *live* DATA session to run an AT
+command: sending the "MQTT connected" notification, and `NET0` disabling the
+connection. Both always kill the underlying MQTT session — a PPP LCP/IPCP
+renegotiation doesn't leave esp-mqtt's TCP socket alive underneath, even if
+it gets the same IP straight back. `s_deliberate_suspend` is how
+`SV_TEARDOWN` tells this apart from a real failure: it skips the failure
+counter and doesn't post `CELLULAR_EVENT_LOST`, just redialing immediately
+instead. Without this guard, sending the "connected" notification would
+itself trigger a "lost" event and reset `s_connected_notified`, causing the
+very next (re)connect to try sending it again, forever — this was a real bug
+hit and fixed during development.
+
+### 3.8 Runtime data-connection toggle (`NET`)
+
+`NET0`/`NET1`, via MQTT or SMS, backed by `cellular_set_data_enabled()`:
+
+- `NET0` disables the data connection at runtime and drops whatever's
+  currently up (or mid-connect) immediately, flagged as self-inflicted
+  (§3.7) so it doesn't look like a failure. Intended use: an on-demand
+  security lockdown — while disabled, the only way to reach the device is
+  the two trusted SMS numbers. Broadcasts `MQTT disabled via NET0. Device
+  now running SMS-only. Text NET1 to reconnect.` to both trusted numbers
+  (`s_notify_disabled`, consumed from `SV_TEARDOWN`'s self-inflicted-teardown
+  branch, right after the modem's back in COMMAND mode — no need to
+  defer/retry the way boot/giving-up are, since the modem was fully
+  functional moments earlier).
+- `NET1` re-enables it; picked up within ~5s via `SV_CONNECT`'s holding-loop
+  cadence.
+- Not persisted — always defaults back to enabled on every boot/power cycle.
+- Both directions are technically wired on both channels, but only two
+  combinations are actually real-time: `NET0` via MQTT (you're connected
+  when you send it) and `NET1` via SMS (the only way back in once
+  disabled). `NET0` via SMS while still connected could take a long time to
+  be noticed (SMS isn't actively checked while stably connected, §3.6), and
+  `NET1` via MQTT is moot by construction (no MQTT to receive it on once
+  disabled).
+
+### 3.9 MQTT log topic & timestamps
+
+`CONFIG_CELLULAR_MQTT_PUB_TOPIC` (default `columna/log`) receives
+human-readable log lines: command-received acks, rejected-command reports,
+and `STA`'s full status report — all via `cellular_mqtt_publish()`.
+
+Every publish and every SMS reply/notification is prefixed with a timestamp
+(`timestamp_prefix()`):
+
+- If a sync has ever completed (`s_time_synced`): local time,
+  `dd/mm/yyyy HH:MM:SS`, fixed UTC-3 (`TZ=ART3` set once in
+  `cellular_init()` — Argentina hasn't observed DST since 2009, so no DST
+  rules are needed).
+- Otherwise: `[no time sync, t=<ms since boot>]`, using the same
+  milliseconds-since-boot convention as `ESP_LOG`'s own `(123456)` prefix,
+  so it can still be cross-referenced against the serial log.
+
+**`s_time_synced` is deliberately a separate, persistent flag, *not* a live
+check of `sntp_get_sync_status()`.** That API is not the "are we synced"
+flag its name suggests: per its own doc comment, it reports
+`SNTP_SYNC_STATUS_COMPLETED` only momentarily right after a sync, then resets
+to `SNTP_SYNC_STATUS_RESET` while waiting for the *next* periodic resync
+(`CONFIG_LWIP_SNTP_UPDATE_DELAY`, 1h default) — even though the system clock
+it already set stays perfectly valid the whole time in between. An earlier
+version of this code checked that status directly, which made timestamps
+incorrectly flip back to "no time sync" about once an hour even though the
+clock was fine the entire time. `s_time_synced` is set once, in
+`on_sntp_synced()`, and never cleared.
+
+SNTP (`CELLULAR_SNTP_SERVER`, default `pool.ntp.org`) is started once at
+boot and syncs opportunistically whenever the PPP link happens to be up,
+independent of the supervisor's state — no explicit hook needed. Every sync
+(the first one and every periodic resync after) logs `SNTP time synced:
+<epoch>` locally and publishes `SNTP time synced` to the MQTT log topic
+(best-effort — silently a no-op if MQTT isn't connected at that exact
+moment), so it's possible to tell whether it's working at all (relevant if
+an APN filters outbound UDP/123 while still allowing MQTT's TCP traffic
+through — see §9).
+
+**`on_sntp_synced()` runs on lwIP's own TCP/IP task, not `supervisor_task`**
+(`sntp_sync_time()` is invoked via `tcpip_callback()`) — that task's stack is
+sized for lwIP's own needs. An earlier version of this callback called
+`cellular_mqtt_publish()` directly from there and reliably crashed the whole
+device shortly after, with an assert deep inside an unrelated FreeRTOS queue
+— the classic signature of a stack overflow corrupting nearby heap memory,
+surfacing later when a completely different task touched its own corrupted
+structure. Fixed by keeping the callback itself minimal (just sets
+`s_time_synced` and `BIT_SNTP_SYNCED`) and doing the actual publish from
+`SV_MQTT`'s wait loop instead, which runs on `supervisor_task`'s comfortably
+sized 4096-byte stack. Any future SNTP callback work should stay equally
+minimal for the same reason.
+
+The timestamp always reflects *when the message was built*, not whenever
+it's actually delivered/read — both `cellular_mqtt_publish()` and the SMS
+send wrapper (`send_sms_ts()`) compute it synchronously at the point of
+sending.
+
+## 4. Component: `frame_mngr`
+
+### 4.1 Data model
+
+A single `frame_t` (`s_current_frame`) plus independent overlay/loop state,
+all owned exclusively by `frame_mngr_task` (no locking needed):
+
+- **Background loop** (`s_loop_enabled`, default **on**): picks a new random
+  frame (excluding a hardcoded frame) every 60s. Runs regardless of link
+  connectivity. Paused by any of `FRM`/`BRI`/`BLK`/`ROT`/`INV`; resumed by
+  `AUT` — which continues from whatever frame/brightness/blink/rotation a
+  preceding manual command left in place, *not* a fresh random frame with
+  loop defaults (that reset behavior — 100ms rotation, no blink, 70%
+  brightness, new random frame — is what only the very first-ever connect
+  uses, via `resume_from_disconnect()`, see below).
+- **Disconnected-indicator overlay** (`s_link_lost_indicator`, default
+  **raised** at boot): a pure render-time substitution (solid yellow,
+  200ms blink) that replaces whatever the loop/pause state would otherwise
+  show, without touching any of it — lifting it reveals exactly what was
+  running underneath. Raised by `DIS`, lowered by `CON` (both internal-only,
+  driven by `cellular`'s `CELLULAR_EVENT_LOST`/`READY`).
+  **Only ever raised once, for the very first link-down since boot**
+  (`s_ever_linked_up`) — later disconnects are deliberately *not* shown
+  visually at all (they're reported via SMS/MQTT text instead, see
+  `cellular.c`'s notifications), so a run of several disconnect/reconnect
+  blips within a short span isn't visually disruptive with a repeated
+  yellow blink. If the overlay stays raised more than 60s without a `CON`
+  (`DISCONNECTED_FALLBACK_MS`, only reachable during that first, pre-connect
+  wait), the render loop gives up waiting and starts looping from a fixed
+  frame anyway, on the theory that showing *something* beats an indefinite
+  yellow blink.
+- **`CON` after the first connect**: since the indicator is never raised
+  again, `handle_link_up_cmd()` has nothing to lower — it just re-enables
+  the loop (identical to `AUT`) if it was paused, or does nothing at all if
+  the loop was already running throughout the disconnect — and does neither
+  if ping-pong mode (§4.1.1) is active, since that's a deliberate manual mode
+  too and a reconnect must not silently turn it off. Either way, a
+  disconnect/reconnect blip never discards a manually-set
+  frame/brightness/blink/rotation/ping-pong state and never forces a jump
+  back to `CONNECT_FIRST_FRAME` — only the very first connect after boot
+  gets that fresh-start treatment.
+
+#### 4.1.1 Ping-pong mode
+
+A few pixels bouncing back and forth, enabled by `PPG1` / disabled by `PPG0`
+(`s_pingpong_enabled`). Built as a **render-time substitution**, the same
+pattern as the disconnected-indicator overlay — it never touches
+`s_current_frame.frame_data`, so `PPG0` needs no save/restore logic, it just
+reveals whatever was already there.
+
+- **Position** (`s_pingpong_pos`/`s_pingpong_dir`) bounces at either end of
+  the strip instead of wrapping — the one genuinely new piece of render
+  logic, since every other mode in this file only ever wraps (see the
+  marquee rotation in §4.3).
+- **Speed, brightness, blink are not separate ping-pong settings** —
+  `ROT`/`BRI`/`BLK` are reused as-is, applying to `s_current_frame`'s
+  existing fields exactly as they do to a stored frame (`ROT`'s value is
+  literally the ping-pong step interval, falling back to
+  `PINGPONG_DEFAULT_STEP_MS` if it's currently 0, which would otherwise
+  freeze the ball). Colors are the only new state: `PPC`/`PPK` set
+  `s_pingpong_ball_color`/`s_pingpong_bg_color`, both packed 24-bit
+  `0xRRGGBB` values. Parsed as **hex, not decimal** — the one payload format
+  that isn't base 10 — via `parse_int_payload_base()` (a thin generalization
+  of the same `parse_int_payload()` every other command uses, adding a
+  `base` argument; existing callers are unaffected, still base 10). A bare
+  `FF0000` and an explicit `0xFF0000` both work (`strtol()`'s own tolerance
+  for an optional prefix in base 16).
+- **Mutually exclusive with the loop**, same as any manual command
+  (`PPG1` sets `s_loop_enabled = false`). `PPG0` does *not* auto-resume the
+  loop (matches how turning off a static frame doesn't either) — `AUT` is
+  the only thing that both resumes the loop from its current state *and*
+  clears ping-pong, treating it as another manual override `AUT` supersedes.
+- Ball size is fixed (`PINGPONG_BALL_SIZE`, 3 pixels) — not currently its own
+  command; the customization surface deliberately stayed to speed + two
+  colors, reusing existing validated commands wherever possible instead of
+  inventing new ones.
+
+### 4.2 Command table
+
+| Command | Effect | Payload |
+|---|---|---|
+| `FRM` | Load a specific frame, pause the loop | integer, 1..provisioned frame count |
+| `BRI` | Set brightness | integer, 0..100 |
+| `BLK` | Set blink interval (0 = off) | integer, 0..3,600,000 ms |
+| `ROT` | Set rotation/marquee speed (0 = off) | integer, 0..3,600,000 ms |
+| `INV` | Flip rotation direction, from the current offset onward | none |
+| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong mode | none |
+| `PPG` | Enable/disable ping-pong mode (§4.1.1) | `0` or `1` |
+| `PPC` | Set ping-pong ball color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
+| `PPK` | Set ping-pong background color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
+| `CON` | Internal only — lower the disconnected overlay | none |
+| `DIS` | Internal only — raise the disconnected overlay | none |
+
+All validation (`cmd_payload_is_valid()`) happens synchronously in
+`frame_mngr_cmd_dispatch()`, before the command is even queued to
+`frame_mngr_task` — this is what lets both MQTT and SMS callers get an
+immediate accept/reject answer rather than waiting on the task to actually
+process it.
+
+### 4.3 Render tick
+
+Runs every 100ms (`RENDER_TICK_MS`) from `frame_mngr_task`: advances the
+loop/blink/rotation/indicator timers, composes the final pixel buffer
+(indicator overlay wins outright when raised; otherwise the current frame
+with brightness scaling and rotation offset applied), and pushes it via
+`rgb_strip_show()`. A strip-write failure is reported (§3.5's error
+callback) once at onset of a run of failures, not on every single 100ms
+tick, to avoid flooding the MQTT log topic during a persistent fault.
+
+## 5. Component: `rgb_strip`
+
+Thin driver: one RMT TX channel + WS2812-style byte encoder per configured
+GPIO (default GPIO 25/26/27, `RGB_STRIP_GPIO_0/1/2`), all three pushed the
+same pixel buffer in lock-step on every `rgb_strip_show()` call. No external
+managed component — reuses the same waveform approach as ESP-IDF's own
+`led_strip` example. On a per-channel transmit failure, it resets that one
+RMT channel (`rmt_disable`/`rmt_enable`) rather than giving up, since a
+wedged channel has been observed in practice (§9).
+
+## 6. Component: `frame_partition`
+
+Read/write access to fixed-size (300-byte, 100 LEDs × 3 bytes BRG) frames
+packed back-to-back in a dedicated flash partition. The *provisioned* frame
+count (as opposed to the partition's raw capacity) is persisted in NVS,
+seeded from `FRAME_PARTITION_INITIAL_FRAME_COUNT` (default 22) only the
+first time the device boots with nothing stored yet — every frame-picking
+consumer (the loop's random pick, `FRM`'s upper bound) uses this count, not
+raw capacity, so frames beyond what's actually been provisioned are never
+selected. `frame_partition_write()` bumps the count automatically when
+writing past it; writes take an internal lock since NOR flash erases a whole
+4096-byte sector at a time and a 300-byte frame doesn't divide it evenly, so
+a write has to read-patch-erase-write whole sectors without disturbing
+neighbouring frames sharing one.
+
+## 7. Component: `power_sense`
+
+Single ADC1 oneshot reading (`POWER_SENSE_ADC_CHANNEL`, default channel 0 =
+GPIO36) against a configurable threshold (`POWER_SENSE_THRESHOLD_MV`,
+default 1800mV), reported as a plain present/absent boolean, used in the
+status report. **The sensor's raw output (~3.6V) exceeds the ESP32 ADC's
+safe input range** — this assumes an external resistor divider (e.g. a 1:1
+10k/10k, halving it to ~1.8V) is in place before the signal reaches the
+configured pin. On this hardware it is currently wired **without** that
+divider (see §9) — the firmware was built assuming one would be added.
+
+## 8. Full command reference
+
+| Cmd | Payload | MQTT | SMS | Handler |
+|---|---|---|---|---|
+| `FRM` | 1..N | ✓ | ✓ | `frame_mngr` |
+| `BRI` | 0..100 | ✓ | ✓ | `frame_mngr` |
+| `BLK` | 0..3,600,000 | ✓ | ✓ | `frame_mngr` |
+| `ROT` | 0..3,600,000 | ✓ | ✓ | `frame_mngr` |
+| `INV` | none | ✓ | ✓ | `frame_mngr` |
+| `AUT` | none | ✓ | ✓ | `frame_mngr` |
+| `PPG` | `0`/`1` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
+| `PPC` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
+| `PPK` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
+| `STA` | none | ✓ | ✓ (exact word) | `cellular` (status report) |
+| `NET` | `0`/`1` | ✓ (real-time for `0`) | ✓ (real-time for `1`) | `cellular` (§3.8) |
+| `CON`/`DIS` | none | rejected | rejected | internal only, `cellular` → `frame_mngr` |
+
+Command letters are **case-sensitive over MQTT** (must be exact uppercase,
+e.g. `FRM5` not `frm5`) and **case-insensitive over SMS** (uppercased before
+dispatch, since it's normally hand-typed) — see §3.5/§3.6.
+
+## 9. Known issues, caveats & deliberately-not-done
+
+- **Default event-loop task stack overflow (root-caused, fixed)**: the
+  device reliably crash-rebooted a few hundred ms after any MQTT command was
+  received or `CELLULAR_EVENT_READY` fired, with an assert deep inside an
+  unrelated FreeRTOS queue (`xQueueGenericSend`, from
+  `esp_event_loop_run()`'s own recursive mutex give-back) — the classic
+  signature of stack overflow corrupting nearby heap memory, surfacing later
+  when some unrelated code touched the corrupted structure. Root cause:
+  `CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE` (the default event-loop task —
+  the one every `CELLULAR_EVENT` handler, i.e. `main.c`'s
+  `on_cellular_event()`, runs on) defaults to a mere 2304 bytes, and that
+  handler now calls `cellular_mqtt_publish()` (~340 bytes of local buffers)
+  which calls into `esp_mqtt_client_publish()` — all nested on top of
+  `esp_event_loop_run()`'s own frame, plus several `ESP_LOG`/`snprintf` calls
+  each claiming their own stack. Fixed by raising it to 6144 in both
+  `sdkconfig` and `sdkconfig.defaults` (the latter specifically so a config
+  regeneration can't silently revert to the crash-prone default). A related,
+  separately-real bug was also found and fixed along the way:
+  `on_sntp_synced()` (see §3.9) was making the same kind of
+  `cellular_mqtt_publish()` call from lwIP's own TCP/IP task, which has an
+  even smaller, differently-purposed stack budget — fixed by deferring that
+  publish to `supervisor_task` instead. Both were real, independently
+  reproducible stack-overflow risks from the same underlying pattern:
+  calling into `esp_mqtt_client_publish()` from a task whose stack wasn't
+  sized with that in mind.
+- **Rx Break / silent UART corruption**: the modem UART occasionally reports
+  a "Rx Break" (RXD held low for a full frame) with no clear root cause
+  identified — possibly a power-rail sag on the modem's supply during a TX
+  burst or LED current transient, possibly something else. Outside CMUX mode
+  (which this project doesn't use), `esp_modem`'s own error handling no-ops
+  on this, so nothing reacts to it directly. A fix that hooked
+  `esp_modem_set_error_cb()` to force an immediate reconnect on this
+  condition was built and tested, but reverted — it forced reconnects far
+  more often than warranted (some Rx Breaks are apparently benign/transient)
+  and lives on a separate branch if revisited. The lighter mitigation kept
+  in this branch instead: a shorter MQTT keepalive
+  (`CELLULAR_MQTT_KEEPALIVE_S`, default 15s vs. esp-mqtt's 120s default) so
+  a genuinely dead connection is still caught reasonably quickly via the
+  normal PING/PONG path, without reacting to Rx Break specifically.
+- **`power_sense` wired without its resistor divider**: see §7 — the raw
+  sensor output is close to the ESP32 ADC pin's absolute maximum rating.
+  Works today but is a hardware risk the firmware can't correct in software.
+- **Public, unauthenticated MQTT broker** (`broker.hivemq.com` by default,
+  no username/password configured): anyone who knows the topic name can
+  publish to it. Payload validation and the `CON`/`DIS` lockout blunt most
+  of the practical risk, and `NET0` provides an escape hatch to drop MQTT
+  entirely if this becomes a real concern, but a private broker or
+  credentials would close the gap more fully.
+- **`NET` state isn't persisted**: a power cycle always re-enables the data
+  connection, even if it was deliberately disabled. Deliberate simplicity —
+  treat `NET0` as a live/session toggle, not a permanent configuration.
+- **SMS is not checked while stably connected** (by design, see §3.6) — the
+  previous hourly forced check was removed because it cost a real, visible
+  reconnect every time just to peek for messages that usually weren't
+  there. `NET0` is the deliberate replacement for "I need SMS access right
+  now."
+- **Argentine mobile number ambiguity**: carriers/networks have been
+  observed to report an incoming SMS sender's caller ID both with and
+  without the "9" mobile-access-code digit for the same physical number.
+  `number_matches()` works around this by matching only the last 10 digits
+  rather than the full E.164 string.
+- **`esp_modem_set_command_mode()`/`esp_modem_resume_data_mode()`** (the
+  lightweight "+++"/"ATO" escape that would pause AT access without
+  disturbing a live PPP session) are not actually linkable in this vendored
+  `esp_modem` version — the C++ methods exist but their C wrappers are
+  missing from `esp_modem_c_api.cpp` in every build configuration. Every
+  "briefly go to COMMAND mode" operation in this codebase (SMS checks, the
+  reconnect notification, `NET0`) therefore uses a real
+  `esp_modem_set_mode(COMMAND/DATA)` round trip instead — a genuine PPP
+  teardown + redial, not a quiet pause, which is *why* those operations
+  always kill the live MQTT session underneath (§3.7).
+- **GPIO27** (one of the 3 strip outputs) was suspected dead during
+  development after an isolated hardware test showed 0V with no toggling —
+  temporarily moved to GPIO14, then reverted back to GPIO27 after further
+  investigation (root cause not conclusively documented). Current
+  configuration uses GPIO25/26/27 as originally intended.
+- **Modem hardware reset GPIO** (`CELLULAR_HAS_RESET_GPIO`) exists in code
+  but is disabled by default — an earlier attempt to wire a physical
+  reset/PWRKEY pin didn't work reliably on this hardware and was backed out.
+  Software `AT+CRESET` is the only reset mechanism actually in use.
+
+## 10. Configuration reference
+
+All Kconfig options live under `main/Kconfig` (MQTT broker/topic identity)
+and each component's own `Kconfig`. Notable ones not already covered above:
+`CELLULAR_UART_TX_PIN`/`RX_PIN` (default 18/19), `CELLULAR_UART_BAUD`
+(115200), `CELLULAR_CONNECT_TIMEOUT_MS` (60000),
+`CELLULAR_SUBSCRIBE_TIMEOUT_MS` (15000), `CELLULAR_DISABLE_DATA_CONNECTION`
+(compile-time SMS-only test mode, distinct from the runtime `NET` toggle).
+See each `Kconfig` file directly for the full, current list with defaults —
+this document intentionally doesn't duplicate every field, only the ones
+load-bearing for understanding the design.
