@@ -158,7 +158,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
   as MQTT's, case-insensitive, exact match after trimming) gets the full
   compact status
   report (`build_status_report()` — frame/brightness/blink/rotation/mode,
-  link status, signal, 12V rail, LED indicator state, frame counts; kept
+  link status, signal, 12V-rail power sense, LED indicator state, frame counts; kept
   under 160 chars, a single SMS segment).
 - **Commands**: anything else is parsed with the *same* 3-char grammar as
   MQTT (case-insensitive, since SMS is typically hand-typed) and routed
@@ -509,13 +509,20 @@ neighbouring frames sharing one.
 ## 7. Component: `power_sense`
 
 Single ADC1 oneshot reading (`POWER_SENSE_ADC_CHANNEL`, default channel 0 =
-GPIO36) against a configurable threshold (`POWER_SENSE_THRESHOLD_MV`,
-default 1800mV), reported as a plain present/absent boolean, used in the
-status report. **The sensor's raw output (~3.6V) exceeds the ESP32 ADC's
-safe input range** — this assumes an external resistor divider (e.g. a 1:1
-10k/10k, halving it to ~1.8V) is in place before the signal reaches the
-configured pin. On this hardware it is currently wired **without** that
-divider (see §9) — the firmware was built assuming one would be added.
+GPIO36) of an ACS712 current sensor on the 12V rail, reported as both the
+raw voltage (`power_sense_read_mv()`) and a calculated current
+(`power_sense_read_ma()` / `power_sense_calc_ma()`), used in the status
+report. The calculation is a straight-line fit from two empirically
+measured constants — `POWER_SENSE_ZERO_MV` (output at zero current, default
+1600mV) and `POWER_SENSE_SENSITIVITY_MV`/`_MA` (output increases by the
+former per the latter of current, default 100mV per 1500mA) — since this
+ACS712 is powered at 3.3V rather than its datasheet-nominal 5V, which is
+why its zero point is ~1.6V rather than ~2.5V; re-measure both if the
+sensor, its supply, or the wiring changes. No resistor divider is fitted
+between the sensor and the ADC pin on this hardware — comfortably safe at
+the calibrated zero point, but a large current draw pushes the output
+higher (see the calibration constants), so confirm the expected maximum
+current stays within a voltage the ADC pin can safely see.
 
 ## 8. Full command reference
 
@@ -579,9 +586,12 @@ dispatch, since it's normally hand-typed) — see §3.5/§3.6.
   (`CELLULAR_MQTT_KEEPALIVE_S`, default 15s vs. esp-mqtt's 120s default) so
   a genuinely dead connection is still caught reasonably quickly via the
   normal PING/PONG path, without reacting to Rx Break specifically.
-- **`power_sense` wired without its resistor divider**: see §7 — the raw
-  sensor output is close to the ESP32 ADC pin's absolute maximum rating.
-  Works today but is a hardware risk the firmware can't correct in software.
+- **`power_sense` wired without a resistor divider**: see §7 — comfortably
+  safe at the calibrated ~1.6V zero point, but there's no software limit on
+  how high a large current draw can push the sensor's output, and nothing
+  currently protects the ADC pin if that approaches its absolute maximum
+  rating. Works today but is a hardware risk the firmware can't correct in
+  software.
 - **`LED_INDICATOR_GPIO` defaults to GPIO0**, an ESP32 boot-mode strapping
   pin (§3.9). Kept as-is to match current hardware wiring rather than
   silently reassigned, but it means the indicator (on by default ~5s after

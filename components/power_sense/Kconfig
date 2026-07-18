@@ -10,17 +10,30 @@ menu "Power Sense (12V rail via current sensor)"
             Check the ESP32 datasheet's ADC1 channel-to-GPIO table if wiring
             to something other than GPIO36.
 
-    config POWER_SENSE_THRESHOLD_MV
-        int "Voltage threshold (mV) above which 12V is considered present"
-        default 1800
+    config POWER_SENSE_ZERO_MV
+        int "Sensor output (mV) at zero current"
+        default 1600
         help
-            IMPORTANT: this assumes a voltage divider between the sensor and
-            the ESP32 pin. The sensor's own ~3.6V "12V present" output
-            exceeds the ESP32 ADC's safe/accurate input range (~0-2.5V with
-            12dB attenuation) and is uncomfortably close to the absolute max
-            voltage rating of any GPIO (~3.6V) -- do not wire it directly to
-            the ADC pin. A simple 1:1 resistor divider (e.g. 10k/10k) halves
-            it to ~1.8V present / ~0V absent, which is what this default
-            assumes. Adjust to match whatever divider ratio you actually use.
+            ACS712 output at zero current, measured empirically for this
+            sensor/supply. Ratiometric to the sensor's own Vcc (nominally
+            Vcc/2) -- this is powered at 3.3V here, not the datasheet's
+            usual 5V, hence ~1.6V rather than ~2.5V. Re-measure if the
+            sensor or its supply changes.
+
+    config POWER_SENSE_SENSITIVITY_MV
+        int "Sensor sensitivity: mV change"
+        default 100
+        help
+            Paired with POWER_SENSE_SENSITIVITY_MA below: output increases
+            by this many mV per that many mA of current. Measured
+            empirically as +100mV per +1.5A.
+
+    config POWER_SENSE_SENSITIVITY_MA
+        int "Sensor sensitivity: mA per POWER_SENSE_SENSITIVITY_MV"
+        default 1500
+        help
+            See POWER_SENSE_SENSITIVITY_MV. Current is calculated as
+            (measured_mV - POWER_SENSE_ZERO_MV) * POWER_SENSE_SENSITIVITY_MA
+            / POWER_SENSE_SENSITIVITY_MV.
 
 endmenu
