@@ -148,7 +148,7 @@ static bool                     s_notify_disabled = false;
  *  *next* periodic resync (CONFIG_LWIP_SNTP_UPDATE_DELAY, 1h default) --
  *  even though the system clock it already set stays perfectly valid in the
  *  meantime. Checking that status directly (as an earlier version of this
- *  file did) made timestamp_prefix() incorrectly flip back to "no time
+ *  file did) made message_prefix() incorrectly flip back to "no time
  *  sync" once an hour. */
 static bool                     s_time_synced = false;
 
@@ -453,35 +453,39 @@ static bool is_trusted_sender(const char *sender) {
 }
 
 /**
- * @brief Writes a compact timestamp prefix (including trailing space) into
- *        buf: a human-readable local (America/Argentina/Buenos_Aires, fixed
- *        UTC-3 -- see the TZ set in cellular_init(), no DST rules needed
- *        since Argentina hasn't observed DST since 2009) datetime once SNTP
- *        has completed a sync, or a boot-uptime marker (matching ESP_LOG's
- *        own "(123456)" ms-since-boot convention, so it can still be
- *        cross-referenced against the serial log) while no wall-clock time
- *        is available yet.
+ * @brief Writes "CONFIG_DEVICE_ID <timestamp> " (including trailing space)
+ *        into buf: CONFIG_DEVICE_ID identifies which physical device sent
+ *        this, since multiple devices may share the same MQTT topics and
+ *        trusted SMS numbers; the timestamp is a human-readable local
+ *        (America/Argentina/Buenos_Aires, fixed UTC-3 -- see the TZ set in
+ *        cellular_init(), no DST rules needed since Argentina hasn't
+ *        observed DST since 2009) datetime once SNTP has completed a sync,
+ *        or a boot-uptime marker (matching ESP_LOG's own "(123456)"
+ *        ms-since-boot convention, so it can still be cross-referenced
+ *        against the serial log) while no wall-clock time is available yet.
  * @note Always reflects the moment this is called -- i.e. when the message
  *       being built actually happened -- not whenever it's eventually
  *       delivered/read.
  */
-static void timestamp_prefix(char *buf, size_t len) {
+static void message_prefix(char *buf, size_t len) {
+    char ts[40];
     if (s_time_synced) {
         time_t now = time(NULL);
         struct tm tm_local;
         localtime_r(&now, &tm_local);
-        strftime(buf, len, "%d/%m/%Y %H:%M:%S ", &tm_local);
+        strftime(ts, sizeof(ts), "%d/%m/%Y %H:%M:%S ", &tm_local);
     } else {
-        snprintf(buf, len, "[no time sync, t=%lldms] ", (long long)(esp_timer_get_time() / 1000));
+        snprintf(ts, sizeof(ts), "[no time sync, t=%lldms] ", (long long)(esp_timer_get_time() / 1000));
     }
+    snprintf(buf, len, "%s %s", CONFIG_DEVICE_ID, ts);
 }
 
-/** @brief esp_modem_send_sms() wrapper that prefixes the same timestamp used for MQTT logs (see timestamp_prefix()). */
+/** @brief esp_modem_send_sms() wrapper that prefixes the same device ID + timestamp used for MQTT logs (see message_prefix()). */
 static esp_err_t send_sms_ts(const char *number, const char *text) {
-    char ts[40];
-    timestamp_prefix(ts, sizeof(ts));
-    char full[220]; /* timestamp_prefix() (<=39 bytes) + the largest SMS reply, build_status_report()'s 161-byte compact status report */
-    snprintf(full, sizeof(full), "%s%s", ts, text);
+    char prefix[64];
+    message_prefix(prefix, sizeof(prefix));
+    char full[244]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s 161-byte compact status report */
+    snprintf(full, sizeof(full), "%s%s", prefix, text);
     return esp_modem_send_sms(s_dce, number, full);
 }
 
@@ -1011,7 +1015,7 @@ static void supervisor_task(void *arg) {
  *          classic signature of a stack overflow corrupting nearby heap
  *          memory. Keep this callback itself minimal: set s_time_synced
  *          (the persistent "do we have valid wall-clock time" flag
- *          timestamp_prefix() checks) and BIT_SNTP_SYNCED, nothing else --
+ *          message_prefix() checks) and BIT_SNTP_SYNCED, nothing else --
  *          the actual MQTT publish is done from supervisor_task (a
  *          comfortably-sized 4096-byte stack), see SV_MQTT.
  */
@@ -1034,7 +1038,7 @@ esp_err_t cellular_init(const cellular_config_t *config) {
 
     /* Fixed UTC-3, no DST rules -- Argentina hasn't observed DST since 2009.
      * Purely a local libc setting, doesn't depend on connectivity; affects
-     * every localtime_r() call from here on, in particular timestamp_prefix(). */
+     * every localtime_r() call from here on, in particular message_prefix(). */
     setenv("TZ", "ART3", 1);
     tzset();
 
@@ -1058,7 +1062,7 @@ esp_err_t cellular_init(const cellular_config_t *config) {
      * no need to hook this to any particular connect event. wait_for_sync is
      * false since this must not block cellular_init(); on_sntp_synced() sets
      * s_time_synced once a sync actually completes, which is what
-     * timestamp_prefix() checks whenever a log/SMS line actually needs one. */
+     * message_prefix() checks whenever a log/SMS line actually needs one. */
     esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_CELLULAR_SNTP_SERVER);
     sntp_cfg.wait_for_sync = false;
     sntp_cfg.sync_cb = on_sntp_synced;
@@ -1083,10 +1087,10 @@ esp_err_t cellular_init(const cellular_config_t *config) {
 esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos, bool retain) {
     if (!topic || !payload) return ESP_ERR_INVALID_ARG;
 
-    char ts[40];
-    timestamp_prefix(ts, sizeof(ts));
-    char full_payload[300]; /* timestamp_prefix() (<=39 bytes) + the largest log line, cellular_publish_status()'s 256-byte verbose report */
-    snprintf(full_payload, sizeof(full_payload), "%s%s", ts, payload);
+    char prefix[64];
+    message_prefix(prefix, sizeof(prefix));
+    char full_payload[324]; /* message_prefix() (<=63 bytes) + the largest log line, cellular_publish_status()'s 256-byte verbose report */
+    snprintf(full_payload, sizeof(full_payload), "%s%s", prefix, payload);
 
     esp_err_t err = ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);

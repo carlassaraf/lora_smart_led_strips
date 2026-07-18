@@ -315,14 +315,24 @@ driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
 - Current state is included in both `STA` reports (§3.6, §3.10) as
   `LED=ON`/`OFF` (compact) or "LED indicator: on/off" (verbose).
 
-### 3.10 MQTT log topic & timestamps
+### 3.10 MQTT log topic, device ID & timestamps
 
 `CONFIG_CELLULAR_MQTT_PUB_TOPIC` (default `columna/log`) receives
 human-readable log lines: command-received acks, rejected-command reports,
 and `STA`'s full status report — all via `cellular_mqtt_publish()`.
 
-Every publish and every SMS reply/notification is prefixed with a timestamp
-(`timestamp_prefix()`):
+Every publish and every SMS reply/notification is prefixed with the
+device's `CONFIG_DEVICE_ID` and a timestamp (`message_prefix()`) — the
+device ID matters because multiple devices are expected to share the same
+MQTT topics (and possibly the same trusted SMS numbers), so without it
+there'd be no way to tell which physical device a given log line, status
+report, or notification came from. `CONFIG_DEVICE_ID` doubles as the MQTT
+client ID (`cellular_config_t.client_id`, built from it in `main.c`) for
+the same reason in reverse: two devices connecting with the same client ID
+would have the broker repeatedly disconnect whichever one connected first,
+per the MQTT spec.
+
+The timestamp portion is:
 
 - If a sync has ever completed (`s_time_synced`): local time,
   `dd/mm/yyyy HH:MM:SS`, fixed UTC-3 (`TZ=ART3` set once in

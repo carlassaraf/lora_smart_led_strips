@@ -20,11 +20,15 @@ Solo **dos números de teléfono autorizados** pueden enviar comandos o recibir 
 | Dato | Valor |
 |---|---|
 | Broker | `mqtt://broker.hivemq.com` (público, sin usuario/contraseña) |
-| Client ID | `columna-master` |
+| Client ID | Un ID distinto por dispositivo (ej. `COL-02`) — ver "Varios dispositivos" abajo |
 | Tema para enviar comandos | `columna/led` |
 | Tema donde el dispositivo publica logs/respuestas | `columna/log` |
 
 Para enviar un comando, publicar el texto del comando (ej. `FRM5`) en `columna/led`. Para ver las respuestas, confirmaciones de conexión, y reportes de estado, suscribirse a `columna/log`.
+
+### Varios dispositivos
+
+Si hay más de un dispositivo, todos comparten los mismos temas (`columna/led` para comandos, `columna/log` para respuestas) — un comando publicado en `columna/led` le llega a todos. Cada dispositivo tiene su propio Client ID (ej. `COL-02`), y cada línea que publica en `columna/log` (y cada SMS que envía) empieza con ese ID, para poder distinguir de qué dispositivo es cada mensaje.
 
 Al ser un broker público sin autenticación, cualquiera que conozca el nombre del tema podría publicar ahí — la validación de comandos del dispositivo (rechazo de valores fuera de rango, comandos inexistentes, etc.) mitiga la mayor parte del riesgo, y `NET0` permite cortar la conexión a internet por completo si en algún momento se necesita.
 
