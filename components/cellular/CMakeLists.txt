@@ -1,3 +1,3 @@
 idf_component_register(SRCS "cellular.c"
                         INCLUDE_DIRS "include"
-                        REQUIRES esp_modem mqtt esp_event esp_netif lwip driver frame_mngr frame_partition power_sense)
+                        REQUIRES esp_modem mqtt esp_event esp_netif lwip esp_driver_gpio frame_mngr frame_partition power_sense)
