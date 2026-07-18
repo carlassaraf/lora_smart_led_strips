@@ -348,16 +348,19 @@ static void build_status_report(char *buf, size_t buf_size, const char *link_sta
     esp_modem_get_signal_quality(s_dce, &rssi, &ber);
     esp_modem_get_network_registration_state(s_dce, &reg_state);
 
+    int pwr_mv = power_sense_read_mv();
+    int pwr_ma = power_sense_calc_ma(pwr_mv);
+
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "LINK=%s RSSI=%d REG=%d\n"
-             "12V=%s LED=%s\n"
+             "PWR=%dmV/%dmA LED=%s\n"
              "FRAMES=%u/%u",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
              link_status, rssi, reg_state,
-             power_sense_12v_present() ? "PRESENT" : "ABSENT",
+             pwr_mv, pwr_ma,
              led_indicator_get_state() ? "ON" : "OFF",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
@@ -386,16 +389,19 @@ static void build_status_report_verbose(char *buf, size_t buf_size, const char *
     esp_modem_get_signal_quality(s_dce, &rssi, &ber);
     esp_modem_get_network_registration_state(s_dce, &reg_state);
 
+    int pwr_mv = power_sense_read_mv();
+    int pwr_ma = power_sense_calc_ma(pwr_mv);
+
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
              "Link: %s. Signal RSSI %d, registration: %s.\n"
-             "12V rail: %s. LED indicator: %s.\n"
+             "Power sense: %dmV, %dmA calculated. LED indicator: %s.\n"
              "Frames stored: %u of %u.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "automatic loop" : "manual (paused)",
              link_status, rssi, reg_state_description(reg_state),
-             power_sense_12v_present() ? "present" : "absent",
+             pwr_mv, pwr_ma,
              led_indicator_get_state() ? "on" : "off",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }

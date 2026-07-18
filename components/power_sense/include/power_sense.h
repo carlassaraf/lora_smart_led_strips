@@ -1,21 +1,28 @@
 /**
  * @file power_sense.h
- * @brief Reads the 12V-rail current sensor's output over ADC1 and reports a
- *        simple present/absent boolean.
+ * @brief Reads a 12V-rail ACS712 current sensor over ADC1 and reports both
+ *        the raw voltage and the current calculated from it.
  *
- * @warning The sensor's raw "12V present" output (~3.6V) exceeds the ESP32
- *          ADC's safe/accurate input range and is uncomfortably close to the
- *          absolute max voltage rating of any GPIO (~3.6V) -- it must be
- *          brought down with a resistor divider (e.g. a 1:1 10k/10k divider,
- *          halving it to ~1.8V) before reaching the configured ADC pin.
- *          CONFIG_POWER_SENSE_THRESHOLD_MV assumes that divider is in place;
- *          adjust it to match whatever ratio you actually use.
+ * @note Calibrated empirically for this sensor/supply (ACS712 powered at
+ *       3.3V, not the datasheet's nominal 5V, which is why the zero point
+ *       is ~1.6V rather than ~2.5V): CONFIG_POWER_SENSE_ZERO_MV is the
+ *       output at zero current, and output increases by
+ *       CONFIG_POWER_SENSE_SENSITIVITY_MV per CONFIG_POWER_SENSE_SENSITIVITY_MA
+ *       of current (measured: +100mV per +1.5A). Re-calibrate both constants
+ *       if the sensor, its supply voltage, or the wiring changes.
+ *
+ * @warning No resistor divider is fitted between the sensor and the ADC pin
+ *          on this hardware. At the calibrated zero point (~1.6V) this is
+ *          comfortably inside the ESP32 ADC's safe/characterized range, but
+ *          a large current draw pushes the output higher (see the
+ *          calibration constants above) -- confirm the expected maximum
+ *          current stays within a voltage the ADC pin can safely see
+ *          (well under its ~3.6V absolute maximum) for this installation.
  */
 
 #ifndef POWER_SENSE_H
 #define POWER_SENSE_H
 
-#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -24,17 +31,38 @@ extern "C" {
 
 /**
  * @brief Set up the ADC1 channel (CONFIG_POWER_SENSE_ADC_CHANNEL) used to
- *        sense the 12V rail. Call once before power_sense_12v_present().
+ *        sense the 12V rail. Call once before power_sense_read_mv()/_ma().
  * @return ESP_OK on success.
  */
 esp_err_t power_sense_init(void);
 
 /**
- * @brief Takes a fresh ADC reading and reports whether the 12V rail is present.
- * @return true if the reading is at/above CONFIG_POWER_SENSE_THRESHOLD_MV.
- *         false on an ADC read error too (fails safe to "absent").
+ * @brief Takes a fresh ADC reading of the sensor's output.
+ * @return Millivolts (calibrated if available). 0 on an ADC read error.
  */
-bool power_sense_12v_present(void);
+int power_sense_read_mv(void);
+
+/**
+ * @brief Converts a millivolt reading (as returned by power_sense_read_mv())
+ *        to milliamps, using CONFIG_POWER_SENSE_ZERO_MV/_SENSITIVITY_MV/_MA.
+ *        Pure calculation, no ADC access -- use this (instead of
+ *        power_sense_read_ma()) when you already have an mV reading, e.g. to
+ *        report both values from a single ADC conversion.
+ * @return Milliamps, clamped to 0 (this sensor only monitors draw in one
+ *         direction here, so a negative result -- e.g. ADC noise near the
+ *         zero point -- is reported as 0 rather than a meaningless negative
+ *         current).
+ */
+int power_sense_calc_ma(int mv);
+
+/**
+ * @brief Takes a fresh ADC reading and calculates the current from it.
+ *        Equivalent to power_sense_calc_ma(power_sense_read_mv()); prefer
+ *        that form if you also need the raw mV, to avoid two ADC reads.
+ * @return Milliamps, clamped to 0 (see power_sense_calc_ma()). 0 on an ADC
+ *         read error too.
+ */
+int power_sense_read_ma(void);
 
 #ifdef __cplusplus
 }
