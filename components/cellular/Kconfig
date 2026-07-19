@@ -130,6 +130,48 @@ menu "Cellular Modem (A76XX)"
             or a boot-uptime marker (matching the serial log's own
             "(123456)" ms-since-boot format) if a sync hasn't completed yet.
 
+    config CELLULAR_BALANCE_CHECK_ENABLED
+        bool "Query SIM credit/data balance via SMS on boot"
+        default y
+        help
+            Sends CELLULAR_BALANCE_SMS_TEXT to CELLULAR_BALANCE_SMS_NUMBER
+            once per boot (same free COMMAND-mode window as "Device booted
+            up") and parses the carrier's automated reply for the credit
+            and remaining-data figures, so a SIM that's low on SMS-sending
+            credit gets noticed before it silently stops being able to send
+            any notifications at all. Reported in the boot/STA SMS and in
+            the MQTT status report. Carrier-specific -- see
+            parse_balance_reply() in cellular.c for the exact reply format
+            this expects; a different carrier's automated reply will need
+            its own parser.
+
+    config CELLULAR_BALANCE_SMS_NUMBER
+        string "Short number to query for balance"
+        default "152"
+        depends on CELLULAR_BALANCE_CHECK_ENABLED
+        help
+            Personal (Argentina)'s balance-query shortcode.
+
+    config CELLULAR_BALANCE_SMS_TEXT
+        string "SMS body to send to query balance"
+        default "SALDO"
+        depends on CELLULAR_BALANCE_CHECK_ENABLED
+
+    config CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS
+        int "Attempts to wait for the balance reply before sending the boot SMS without it"
+        default 3
+        depends on CELLULAR_BALANCE_CHECK_ENABLED
+        help
+            "Device booted up" normally waits for the SIM balance reply so
+            both go out as a single SMS ("Device booted up. Balance: ...")
+            instead of two -- this many attempts (each one is either a free
+            SV_CONNECT retry or a forced reconnect from
+            notify_connected_if_pending(), whichever calls it first) before
+            giving up and sending "Device booted up" alone, so a slow or
+            failed carrier reply can't delay it indefinitely. If the
+            balance reply does arrive later, it's still reported via its
+            own follow-up SMS.
+
     config CELLULAR_DISABLE_DATA_CONNECTION
         bool "Disable the PPP/MQTT data connection (SMS-only test mode)"
         default n

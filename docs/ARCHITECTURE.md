@@ -16,7 +16,7 @@ test guide). Everything else under `docs/` is vendor reference material
 
 | Component | Responsibility |
 |---|---|
-| `cellular` | Owns the modem: PPP bring-up via `esp_modem`, MQTT over it via `esp-mqtt`, the SMS backup channel, connection-state notifications, and time sync. Exposes connectivity as `CELLULAR_EVENT`. |
+| `cellular` | Owns the modem: PPP bring-up via `esp_modem`, MQTT over it via `esp-mqtt`, the SMS backup channel, connection-state notifications, time sync, and a boot-time SIM balance check (§3.11). Exposes connectivity as `CELLULAR_EVENT`. |
 | `frame_mngr` | Owns what the LEDs show: the current frame/brightness/blink/rotation, the background "loop" (auto-cycling random frames), the disconnected-indicator overlay, and command validation/dispatch. |
 | `rgb_strip` | Thin RMT driver: pushes one pixel buffer to 3 GPIOs in lock-step. |
 | `frame_partition` | Flash-backed frame storage: read/write fixed-size frames from a dedicated partition, with the provisioned frame count persisted in NVS. |
@@ -381,6 +381,62 @@ The timestamp always reflects *when the message was built*, not whenever
 it's actually delivered/read — both `cellular_mqtt_publish()` and the SMS
 send wrapper (`send_sms_ts()`) compute it synchronously at the point of
 sending.
+
+### 3.11 SIM balance check (`CELLULAR_BALANCE_CHECK_ENABLED`)
+
+Exists because the SIM's ability to send SMS (the entire backup channel,
+plus every "connection lost"/notification message) can silently stop
+working if its SMS-specific credit/bundle runs out, while data/voice keeps
+working fine — nothing else in this codebase would surface that until
+someone specifically notices no SMS ever arrived, so this checks for it
+proactively.
+
+- **Trigger**: from the same free COMMAND-mode `SV_CONNECT` window as
+  "Device booted up", `send_balance_request()` sends
+  `CELLULAR_BALANCE_SMS_TEXT` (default `SALDO`) to
+  `CELLULAR_BALANCE_SMS_NUMBER` (default `152`, Personal Argentina's
+  balance-query shortcode). Attempted independently of, and in parallel
+  with, the boot notification (both just retry every pass until they
+  succeed) — one-shot per boot via `s_balance_requested`.
+- **Deliberately bypasses `send_sms_ts()`**: the carrier's automated system
+  matches the message body against fixed keywords, so it must go out as
+  exactly `SALDO`, not prefixed with the device ID/timestamp every other
+  outbound SMS gets.
+- **Reply reassembly**: Personal's reply is long enough that the network
+  splits it across two separate concatenated SMS (same sender, same
+  timestamp, each carrying half the text — AT+CMGL text mode doesn't
+  surface the UDH concatenation metadata that would make this precise, so
+  "same shortcode, same `AT+CMGL` batch" is the heuristic used instead).
+  `handle_cmgl_response()` intercepts every message from
+  `CELLULAR_BALANCE_SMS_NUMBER` in a batch *before* they'd reach
+  `handle_one_sms()`'s trusted-sender check (this is a reply to a query the
+  device itself sent, not an inbound message, so
+  `CELLULAR_NOTIFY_NUMBER_1`/`_2`'s allowlist doesn't apply to it anyway),
+  concatenates their bodies in listing order, deletes each immediately, and
+  only runs `parse_balance_reply()` once on the reassembled whole after the
+  batch — parsing per-fragment fails on both halves, since neither contains
+  both markers alone.
+- **Parsing**: `parse_balance_reply()` extracts the credit and
+  remaining-data figures from Personal's fixed reply wording (`"Tu credito
+  es de <X> y vence ... Tenes <Y> Gb de datos..."`) as raw substrings, not
+  parsed into a number — both use `,` as the decimal separator (Argentine
+  format) and nothing here does arithmetic on them, so reproducing the
+  carrier's own formatting verbatim avoids a lossy round-trip through a
+  float. A different carrier needs its own shortcode/parser.
+- **Once parsed**: latched into `s_balance_credito`/`s_balance_data_gb`
+  (`s_balance_known` set true, never cleared — the last known balance
+  outlives the boot that fetched it rather than reverting to unknown).
+  `attempt_boot_notification()` (the single place both of `s_boot_notified`'s
+  callers go through) waits up to `CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS`
+  attempts for this before sending "Device booted up", so the common case is
+  one combined SMS — `"Device booted up. Balance: $<credito> credito,
+  <data>GB data."` — rather than two. If the reply arrives after that budget
+  is already spent (boot went out alone), `handle_balance_reply()` sends the
+  balance as its own standalone follow-up instead, so it's never lost, just
+  reported via whichever path is still available. Also folded into both
+  `STA` reports once known: `SALDO=$<credito>/<data>GB` (compact) /
+  `Balance: $<credito> credito, <data>GB data.` (verbose) — omitted
+  entirely (not a placeholder) until the first successful reply.
 
 ## 4. Component: `frame_mngr`
 
