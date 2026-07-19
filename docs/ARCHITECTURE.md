@@ -446,8 +446,8 @@ A single `frame_t` (`s_current_frame`) plus independent overlay/loop state,
 all owned exclusively by `frame_mngr_task` (no locking needed):
 
 - **Background loop** (`s_loop_enabled`, default **on**): picks a new random
-  frame (excluding a hardcoded frame) every 60s. Runs regardless of link
-  connectivity. Paused by any of `FRM`/`BRI`/`BLK`/`ROT`/`INV`; resumed by
+  frame (excluding a hardcoded frame) every 120s (`LOOP_SWITCH_MS`). Runs
+  regardless of link connectivity. Paused by any of `FRM`/`BRI`/`BLK`/`ROT`/`INV`; resumed by
   `AUT` — which continues from whatever frame/brightness/blink/rotation a
   preceding manual command left in place, *not* a fresh random frame with
   loop defaults (that reset behavior — 100ms rotation, no blink, 70%
@@ -470,15 +470,18 @@ all owned exclusively by `frame_mngr_task` (no locking needed):
   frame anyway, on the theory that showing *something* beats an indefinite
   yellow blink.
 - **`CON` after the first connect**: since the indicator is never raised
-  again, `handle_link_up_cmd()` has nothing to lower — it just re-enables
-  the loop (identical to `AUT`) if it was paused, or does nothing at all if
-  the loop was already running throughout the disconnect — and does neither
-  if ping-pong mode (§4.1.1) is active, since that's a deliberate manual mode
-  too and a reconnect must not silently turn it off. Either way, a
-  disconnect/reconnect blip never discards a manually-set
-  frame/brightness/blink/rotation/ping-pong state and never forces a jump
-  back to `CONNECT_FIRST_FRAME` — only the very first connect after boot
-  gets that fresh-start treatment.
+  again, `handle_link_up_cmd()` has nothing to lower — and nothing else to
+  do either. A disconnect/reconnect blip leaves whatever state was in place
+  completely untouched: loop running stays running, a manual pause (`FRM`/
+  `BRI`/`BLK`/`ROT`/`INV`) stays paused on exactly that frame, ping-pong
+  (§4.1.1) stays engaged — and never forces a jump back to
+  `CONNECT_FIRST_FRAME` — only the very first connect after boot gets that
+  fresh-start treatment. **Reconnecting is deliberately not treated as an
+  implicit `AUT`**: if a client was mid-way through setting up a specific
+  frame when the link dropped, the expectation is that it stays exactly as
+  they left it until they explicitly send `AUT` themselves — an earlier
+  version of this function auto-resumed a paused loop on every reconnect,
+  which silently discarded that intent.
 
 #### 4.1.1 Ping-pong mode
 

@@ -347,23 +347,20 @@ static void handle_resume_cmd(const char *payload) {
  *   interrupted) -- clear it with the existing "fresh start" behavior
  *   (resume_from_disconnect()).
  * - The indicator was never raised (see handle_link_down_cmd() -- this is a
- *   reconnect after already having connected once): nothing to lower, so
- *   just resume the loop from wherever it currently is if it was paused,
- *   exactly like "AUT" -- a disconnect/reconnect blip should never discard
- *   a manually-set frame/brightness/blink/rotation or force a jump back to
- *   CONNECT_FIRST_FRAME. If the loop was already running throughout, do
- *   nothing at all. Ping-pong mode is treated the same way: a reconnect
- *   must not silently turn it off (handle_resume_cmd() -- "AUT" -- is the
- *   only thing that does), so this only auto-resumes the loop if it was
- *   paused for an ordinary reason, not because ping-pong is deliberately
- *   engaged.
+ *   reconnect after already having connected once): nothing to lower, and
+ *   nothing else to do either -- a disconnect/reconnect blip leaves
+ *   whatever state was in place (loop running, or paused on a manually-set
+ *   frame/brightness/blink/rotation/ping-pong) completely untouched, and
+ *   never forces a jump back to CONNECT_FIRST_FRAME. If a client was in the
+ *   middle of setting up a specific frame when the link dropped, the
+ *   expectation is that it stays exactly as they left it; only an explicit
+ *   "AUT" resumes the loop from a manual pause -- a reconnect is not
+ *   treated as an implicit one.
  */
 static void handle_link_up_cmd(const char *payload) {
   (void)payload;
   if (s_link_lost_indicator) {
     resume_from_disconnect();
-  } else if (!s_loop_enabled && !s_pingpong_enabled) {
-    handle_resume_cmd(NULL);
   }
   s_ever_linked_up = true;
 }
