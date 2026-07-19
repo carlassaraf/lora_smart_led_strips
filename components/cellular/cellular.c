@@ -486,7 +486,17 @@ static esp_err_t send_sms_ts(const char *number, const char *text) {
     message_prefix(prefix, sizeof(prefix));
     char full[244]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s 161-byte compact status report */
     snprintf(full, sizeof(full), "%s%s", prefix, text);
-    return esp_modem_send_sms(s_dce, number, full);
+    esp_err_t err = esp_modem_send_sms(s_dce, number, full);
+    if (err != ESP_OK) {
+        /* Unlike check_sms()'s "AT+CMGL failed" WARN, this path was
+         * previously silent on failure -- every notify_numbers() caller
+         * (boot/connected/lost/disabled/giving-up notifications, plus SMS
+         * command replies) just saw a bare false/no-op with nothing in the
+         * log explaining why, making "the notification never arrived"
+         * indistinguishable from "it was never attempted". */
+        ESP_LOGW(TAG, "SMS send to %s failed: %s", number, esp_err_to_name(err));
+    }
+    return err;
 }
 
 /**
