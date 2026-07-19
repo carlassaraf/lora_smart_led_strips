@@ -24,7 +24,7 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
  */
 #define INDICATOR_BLINK_MS        200U    /**< Disconnected-indicator overlay: yellow, blinking every 200ms. */
 #define LOOP_ROTATE_MS            100U    /**< Rotation speed applied whenever the loop (re)starts. */
-#define LOOP_SWITCH_MS            60000U  /**< How often the loop picks a new random frame. */
+#define LOOP_SWITCH_MS            120000U /**< How often the loop picks a new random frame. */
 #define LOOP_EXCLUDE_FRAME        21U     /**< Never picked by the loop. */
 #define LOOP_DEFAULT_BRIGHTNESS   70U     /**< Brightness applied whenever the loop (re)starts. */
 #define CONNECT_FIRST_FRAME       3U      /**< First frame shown whenever recovering from a visible disconnect. */
