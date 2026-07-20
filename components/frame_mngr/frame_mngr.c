@@ -281,12 +281,17 @@ void frame_mngr_set_link_down(void) {
 
 void frame_mngr_get_status(frame_mngr_status_t *out) {
   if (!out) return;
-  out->frame_num       = (uint16_t)s_current_frame.frame_num;
-  out->brightness      = s_current_frame.frame_brightness;
-  out->blink_ms        = s_current_frame.frame_blink_ms;
-  out->rotate_ms       = s_current_frame.frame_rot_speed_ms;
-  out->rotate_reversed = s_rotate_dir < 0;
-  out->loop_enabled    = s_loop_enabled;
+  out->frame_num           = (uint16_t)s_current_frame.frame_num;
+  out->brightness          = s_current_frame.frame_brightness;
+  out->blink_ms            = s_current_frame.frame_blink_ms;
+  out->rotate_ms           = s_current_frame.frame_rot_speed_ms;
+  out->rotate_reversed     = s_rotate_dir < 0;
+  out->loop_enabled        = s_loop_enabled;
+  out->pingpong_enabled    = s_pingpong_enabled;
+  out->pingpong_ball_color = s_pingpong_ball_color;
+  out->pingpong_bg_color   = s_pingpong_bg_color;
+  out->stripcolor_enabled  = s_stripcolor_enabled;
+  memcpy(out->stripcolor, s_stripcolor, sizeof(out->stripcolor));
 }
 
 static void frame_mngr_task(void *arg) {

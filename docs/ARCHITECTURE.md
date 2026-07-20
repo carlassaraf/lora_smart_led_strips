@@ -157,9 +157,15 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 - **Trigger**: texting `CELLULAR_SMS_TRIGGER` (default `STA`, same command
   as MQTT's, case-insensitive, exact match after trimming) gets the full
   compact status
-  report (`build_status_report()` — frame/brightness/blink/rotation/mode,
-  link status, signal, 12V-rail power sense, LED indicator state, frame counts; kept
-  under 160 chars, a single SMS segment).
+  report (`build_status_report()` — frame/brightness/blink/rotation/mode
+  (`LOOP`/`PPG`/`SCR`/`MANUAL` -- see `mode_label()`), link status, signal,
+  12V-rail power sense, LED indicator state, data-connection (`NET`) state,
+  frame counts; kept under 160 chars, a single SMS segment, which is
+  deliberately why it does *not* include the ping-pong/strip-color-rotate
+  colors themselves -- just which of those modes is active. Those colors,
+  plus the SIM balance (§3.11) once known, are only in the full-sentence
+  MQTT report (`build_status_report_verbose()`, via `STA` over MQTT or
+  `cellular_publish_status()`), which has no such length constraint.
 - **Commands**: anything else is parsed with the *same* 3-char grammar as
   MQTT (case-insensitive, since SMS is typically hand-typed) and routed
   through `frame_mngr_cmd_dispatch()` / the `NET` handler / the `OUT`

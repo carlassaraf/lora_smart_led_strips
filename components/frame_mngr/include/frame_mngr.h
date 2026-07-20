@@ -2,6 +2,7 @@
 #include <stdbool.h>
 
 #include "frame_partition.h"
+#include "rgb_strip.h"
 
 /** @brief Frame structure */
 typedef struct {
@@ -22,12 +23,17 @@ typedef struct {
 
 /** @brief Snapshot of frame_mngr's current display/loop state (e.g. for an SMS status report). */
 typedef struct {
-  uint16_t frame_num;       /**< Currently loaded frame number. */
-  uint32_t brightness;      /**< 0-100. */
-  uint32_t blink_ms;        /**< 0 = disabled. */
-  uint32_t rotate_ms;       /**< 0 = disabled. */
-  bool     rotate_reversed; /**< true if rotation direction has been flipped via "INV". */
-  bool     loop_enabled;    /**< true = background random-frame loop active, false = paused by a manual command. */
+  uint16_t frame_num;             /**< Currently loaded frame number. */
+  uint32_t brightness;            /**< 0-100. */
+  uint32_t blink_ms;              /**< 0 = disabled. */
+  uint32_t rotate_ms;             /**< 0 = disabled. */
+  bool     rotate_reversed;       /**< true if rotation direction has been flipped via "INV". */
+  bool     loop_enabled;          /**< true = background random-frame loop active, false = paused by a manual command (including ping-pong/strip-color-rotate mode). */
+  bool     pingpong_enabled;      /**< true = ping-pong mode active ("PPG1"). */
+  uint32_t pingpong_ball_color;   /**< Packed 0xRRGGBB, set by "PPC". Meaningful regardless of pingpong_enabled -- retained across mode switches. */
+  uint32_t pingpong_bg_color;     /**< Packed 0xRRGGBB, set by "PPK". Meaningful regardless of pingpong_enabled -- retained across mode switches. */
+  bool     stripcolor_enabled;    /**< true = strip-color-rotate mode active ("SCR1"). */
+  uint32_t stripcolor[RGB_STRIP_COUNT]; /**< Packed 0xRRGGBB per strip, set by "SCL". Meaningful regardless of stripcolor_enabled -- retained across mode switches. */
 } frame_mngr_status_t;
 
 /** @brief Initialize the frame manager, frame storage, and LED strips. */

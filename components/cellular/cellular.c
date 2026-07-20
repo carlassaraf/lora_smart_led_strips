@@ -343,6 +343,27 @@ static void reset_modem(void) {
 }
 
 /**
+ * @brief Compact mode name for the STA report -- distinguishes the
+ *        background loop, ping-pong, and strip-color-rotate mode, all
+ *        three of which otherwise looked identical as "MANUAL" before
+ *        frame_mngr_status_t exposed pingpong_enabled/stripcolor_enabled.
+ */
+static const char *mode_label(const frame_mngr_status_t *fm) {
+    if (fm->loop_enabled) return "LOOP";
+    if (fm->pingpong_enabled) return "PPG";
+    if (fm->stripcolor_enabled) return "SCR";
+    return "MANUAL";
+}
+
+/** @brief Full-sentence equivalent of mode_label(), for the verbose MQTT report. */
+static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
+    if (fm->loop_enabled) return "automatic loop";
+    if (fm->pingpong_enabled) return "ping-pong mode";
+    if (fm->stripcolor_enabled) return "strip-color-rotate mode";
+    return "manual (paused)";
+}
+
+/**
  * @brief Builds the "STA" SMS reply body: current display/loop state (from
  *        frame_mngr, a deliberate exception to this component otherwise
  *        being topic/content-agnostic -- a status report is inherently
@@ -380,17 +401,25 @@ static void build_status_report(char *buf, size_t buf_size, const char *link_sta
     }
 #endif
 
+    /* Ping-pong/strip-color mode is distinguished via MODE below (PPG/SCR
+     * vs. LOOP/MANUAL), but their actual colors are deliberately left out
+     * of this compact report -- real SMS-segment budget (this is meant to
+     * stay under ~160 chars, a single segment) for information that's
+     * usually not what's being asked about via the backup channel. Full
+     * detail either way is in the verbose MQTT report. */
+
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "LINK=%s RSSI=%d REG=%d\n"
-             "PWR=%dmV/%dmA LED=%s\n"
+             "PWR=%dmV/%dmA LED=%s NET=%s\n"
              "FRAMES=%u/%u%s",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
-             fm.loop_enabled ? "LOOP" : "MANUAL",
+             mode_label(&fm),
              link_status, rssi, reg_state,
              pwr_mv, pwr_ma,
              led_indicator_get_state() ? "ON" : "OFF",
+             cellular_data_enabled() ? "ON" : "OFF",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
              balance_line);
 }
@@ -436,15 +465,19 @@ static void build_status_report_verbose(char *buf, size_t buf_size, const char *
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
              "Link: %s. Signal RSSI %d, registration: %s.\n"
-             "Power sense: %dmV, %dmA calculated. LED indicator: %s.%s\n"
+             "Power sense: %dmV, %dmA calculated. LED indicator: %s. Data connection: %s.%s\n"
+             "Ping-pong colors: ball #%06X, background #%06X. Strip colors: #%06X/#%06X/#%06X.\n"
              "Frames stored: %u of %u.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
-             fm.loop_enabled ? "automatic loop" : "manual (paused)",
+             mode_label_verbose(&fm),
              link_status, rssi, reg_state_description(reg_state),
              pwr_mv, pwr_ma,
              led_indicator_get_state() ? "on" : "off",
+             cellular_data_enabled() ? "on" : "off",
              balance_line,
+             (unsigned)fm.pingpong_ball_color, (unsigned)fm.pingpong_bg_color,
+             (unsigned)fm.stripcolor[0], (unsigned)fm.stripcolor[1], (unsigned)fm.stripcolor[2],
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
@@ -526,7 +559,7 @@ static void message_prefix(char *buf, size_t len) {
 static esp_err_t send_sms_ts(const char *number, const char *text) {
     char prefix[64];
     message_prefix(prefix, sizeof(prefix));
-    char full[244]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s 161-byte compact status report */
+    char full[264]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s 181-byte compact status report (grown for NET=/mode-label state) */
     snprintf(full, sizeof(full), "%s%s", prefix, text);
     esp_err_t err = esp_modem_send_sms(s_dce, number, full);
     if (err != ESP_OK) {
@@ -810,7 +843,7 @@ static void handle_one_sms(int index, const char *sender, const char *body, cons
     if (!is_trusted_sender(sender)) {
         ESP_LOGW(TAG, "Ignoring SMS from untrusted sender %s", sender);
     } else if (body_matches_trigger(body)) {
-        char report[161];
+        char report[181]; /* ~155 (original, worst-case-with-balance) + ~8 for "NET=OFF" -- headroom over the ~160-char single-SMS-segment target, see build_status_report(). */
         build_status_report(report, sizeof(report), link_status);
         ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
         send_sms_ts(sender, report);
@@ -1340,7 +1373,7 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
 
     char prefix[64];
     message_prefix(prefix, sizeof(prefix));
-    char full_payload[324]; /* message_prefix() (<=63 bytes) + the largest log line, cellular_publish_status()'s 256-byte verbose report */
+    char full_payload[464]; /* message_prefix() (<=63 bytes) + the largest log line, cellular_publish_status()'s 400-byte verbose report */
     snprintf(full_payload, sizeof(full_payload), "%s%s", prefix, payload);
 
     esp_err_t err = ESP_ERR_INVALID_STATE;
@@ -1354,7 +1387,7 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
 }
 
 esp_err_t cellular_publish_status(void) {
-    char report[256];
+    char report[400];
     build_status_report_verbose(report, sizeof(report), "up");
     return cellular_mqtt_publish(s_config.pub_topic, report, 0, false);
 }
