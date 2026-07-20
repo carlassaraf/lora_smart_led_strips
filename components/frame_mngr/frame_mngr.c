@@ -33,12 +33,20 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
 #define CMD_MAX_INTERVAL_MS       3600000U /**< Sanity ceiling for BLK/ROT payloads (1h) -- not a technical limit, just a bound against garbage/absurd values. */
 /** @} */
 
+/** @brief Max packed-24-bit-RGB (0xRRGGBB) payload -- shared by PPC/PPK and SCL. */
+#define RGB_COLOR_MAX 0xFFFFFFU
+
 /** @name Ping-pong mode defaults
  * @{
  */
-#define PINGPONG_BALL_SIZE       3U        /**< Pixels wide -- fixed, not currently a separate command. */
-#define PINGPONG_DEFAULT_STEP_MS 100U      /**< Fallback step interval if ROT is currently 0 when "PPG1" is issued -- a 0 interval would just freeze the ball. */
-#define PINGPONG_MAX_COLOR       0xFFFFFFU /**< Max PPC/PPK payload -- packed 24-bit RGB (0xRRGGBB). */
+#define PINGPONG_BALL_SIZE       3U   /**< Pixels wide -- fixed, not currently a separate command. */
+#define PINGPONG_DEFAULT_STEP_MS 100U /**< Fallback step interval if ROT is currently 0 when "PPG1" is issued -- a 0 interval would just freeze the ball. */
+/** @} */
+
+/** @name Strip-color-rotate mode defaults
+ * @{
+ */
+#define STRIPCOLOR_DEFAULT_STEP_MS 1000U /**< Fallback rotation interval if ROT is currently 0 when "SCR1" is issued -- a 0 interval would rotate every render tick. */
 /** @} */
 
 // Current frame structure -- base pattern + blink/brightness/rotation settings.
@@ -88,7 +96,23 @@ static int64_t       s_pingpong_tick_us    = 0;
 static uint32_t      s_pingpong_ball_color = 0xFFFFFFU; /**< Packed 0xRRGGBB, default white. Set by "PPC". */
 static uint32_t      s_pingpong_bg_color   = 0x000000U; /**< Packed 0xRRGGBB, default black/off. Set by "PPK". */
 
+/** Strip-color-rotate mode: each of the RGB_STRIP_COUNT physical strip
+ *  outputs shows one full-strip solid color (from s_stripcolor[]), instead
+ *  of all three mirroring the same stored frame -- the only mode that needs
+ *  rgb_strip_show_channels() instead of rgb_strip_show(). A render-time
+ *  substitution like ping-pong/the indicator overlay -- never touches
+ *  s_current_frame.frame_data. Reuses "ROT" as the rotation interval
+ *  (falling back to STRIPCOLOR_DEFAULT_STEP_MS if currently 0) and
+ *  BRI/BLK exactly as a stored frame does, same reuse pattern ping-pong
+ *  established. Mutually exclusive with the loop, same as any other manual
+ *  command; cleared by "AUT" (see handle_resume_cmd()). */
+static bool          s_stripcolor_enabled  = false;
+static uint32_t      s_stripcolor[RGB_STRIP_COUNT] = {0xFF0000U, 0x00FF00U, 0x0000FFU}; /**< Packed 0xRRGGBB per strip, before rotation. Set by "SCL". */
+static uint8_t       s_stripcolor_offset   = 0; /**< Rotation offset into s_stripcolor[], 0..RGB_STRIP_COUNT-1. */
+static int64_t       s_stripcolor_tick_us  = 0;
+
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
+static uint8_t       s_stripcolor_buf[RGB_STRIP_COUNT][RGB_STRIP_BYTES_PER_STRIP]; /**< One solid-color buffer per strip, used only by the branch above. */
 
 /** Optional sink for command-rejection diagnostics; see frame_mngr_set_error_callback(). */
 static frame_mngr_error_cb_t s_error_cb = NULL;
@@ -113,7 +137,10 @@ static void handle_link_down_cmd(const char *payload);
 static void handle_pingpong_enable_cmd(const char *payload);
 static void handle_pingpong_ball_color_cmd(const char *payload);
 static void handle_pingpong_bg_color_cmd(const char *payload);
+static void handle_stripcolor_enable_cmd(const char *payload);
+static void handle_stripcolor_colors_cmd(const char *payload);
 // Render/loop helpers
+static void report_strip_result(esp_err_t err);
 static void render_tick(void);
 static void enter_loop_mode(void);
 static void enter_loop_mode_with_frame(uint16_t frame_num);
@@ -124,6 +151,7 @@ static void reset_rotation_phase(void);
 static void reset_indicator_phase(void);
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b);
 static void fill_pingpong(uint8_t *buf, uint32_t brightness);
+static bool parse_stripcolor_payload(const char *payload, uint32_t out[RGB_STRIP_COUNT]);
 static bool parse_int_payload_base(const char *payload, long min, long max, int base, int *out);
 static bool parse_int_payload(const char *payload, long min, long max, int *out);
 static bool cmd_payload_is_valid(const char *cmd, const char *payload);
@@ -148,6 +176,8 @@ static const struct {
   {"PPG", handle_pingpong_enable_cmd},
   {"PPC", handle_pingpong_ball_color_cmd},
   {"PPK", handle_pingpong_bg_color_cmd},
+  {"SCR", handle_stripcolor_enable_cmd},
+  {"SCL", handle_stripcolor_colors_cmd},
 };
 
 void frame_mngr_init(void) {
@@ -162,10 +192,31 @@ void frame_mngr_set_error_callback(frame_mngr_error_cb_t cb) {
   s_error_cb = cb;
 }
 
+/**
+ * @brief Queues `cmd`/`payload` for frame_mngr_task to dequeue and apply on
+ *        its own schedule (RENDER_TICK_MS cadence, not necessarily right
+ *        away).
+ * @note Copies `payload` into the queue item rather than storing the
+ *       pointer -- callers' payload buffers are frequently transient and
+ *       don't outlive this call: main.c's MQTT path points into
+ *       CELLULAR_EVENT_MQTT_DATA's event_data, which esp_event only
+ *       guarantees valid for the duration of the handler that received it
+ *       (esp_event.c calloc()s a fresh copy per post and frees it once
+ *       handlers return -- nothing keeps it alive for a queue this command
+ *       might still be sitting in 100+ms later); cellular.c's SMS path
+ *       points into a stack buffer local to the function that calls
+ *       frame_mngr_cmd_dispatch(), gone the moment that function returns.
+ *       Storing just the pointer (an earlier version of this function did)
+ *       meant frame_mngr_task could read freed/reused memory by the time it
+ *       actually dequeued the command -- observed on real hardware as
+ *       commands applying with a different command's payload (heap reuse
+ *       landing on a sibling event from the same rapid-fire batch) or
+ *       outright garbage.
+ */
 static void send_cmd(const char *cmd, const char *payload) {
   frame_cmd_t cmd_data = {0};
   strncpy(cmd_data.cmd, cmd, sizeof(cmd_data.cmd) - 1);
-  cmd_data.payload = (void *)payload;
+  strlcpy(cmd_data.payload, payload ? payload : "", sizeof(cmd_data.payload));
   if (xQueueSend(s_cmd_queue, &cmd_data, 0) != pdTRUE) {
     ESP_LOGE(TAG, "Failed to send command '%s' to queue", cmd);
   }
@@ -199,8 +250,10 @@ static bool cmd_payload_is_valid(const char *cmd, const char *payload) {
   if (strcmp(cmd, "INV") == 0) return true;
   if (strcmp(cmd, "AUT") == 0) return true;
   if (strcmp(cmd, "PPG") == 0) return parse_int_payload(payload, 0, 1, &val);
-  if (strcmp(cmd, "PPC") == 0) return parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val);
-  if (strcmp(cmd, "PPK") == 0) return parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val);
+  if (strcmp(cmd, "PPC") == 0) return parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val);
+  if (strcmp(cmd, "PPK") == 0) return parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val);
+  if (strcmp(cmd, "SCR") == 0) return parse_int_payload(payload, 0, 1, &val);
+  if (strcmp(cmd, "SCL") == 0) { uint32_t tmp[RGB_STRIP_COUNT]; return parse_stripcolor_payload(payload, tmp); }
   return false; /* unknown command */
 }
 
@@ -247,11 +300,10 @@ static void frame_mngr_task(void *arg) {
     frame_cmd_t cmd_data;
     if (xQueueReceive(s_cmd_queue, &cmd_data, 0) == pdTRUE) {
       // New command received, process it
-      ESP_LOGI(TAG, "Received command: %s with payload: %s", cmd_data.cmd,
-               cmd_data.payload ? (const char *)cmd_data.payload : "");
+      ESP_LOGI(TAG, "Received command: %s with payload: %s", cmd_data.cmd, cmd_data.payload);
       for (size_t i = 0; i < sizeof(cmd_dispatch_table) / sizeof(cmd_dispatch_table[0]); ++i) {
         if (strncmp(cmd_data.cmd, cmd_dispatch_table[i].cmd, sizeof(cmd_data.cmd)) == 0) {
-          cmd_dispatch_table[i].handler((const char *)cmd_data.payload);
+          cmd_dispatch_table[i].handler(cmd_data.payload);
           break;
         }
       }
@@ -324,9 +376,10 @@ static void handle_invert_cmd(const char *payload) {
  *        rotation a preceding manual command left in place, rather than
  *        jumping to a new random frame with the loop's own defaults (that's
  *        what enter_loop_mode() is for -- used instead on a reconnect, see
- *        resume_from_disconnect()). Also exits ping-pong mode, if active --
- *        "AUT" means "resume normal automatic operation," which supersedes
- *        ping-pong the same way it supersedes a paused FRM/BRI/etc frame.
+ *        resume_from_disconnect()). Also exits ping-pong and strip-color-
+ *        rotate mode, if either is active -- "AUT" means "resume normal
+ *        automatic operation," which supersedes them the same way it
+ *        supersedes a paused FRM/BRI/etc frame.
  * @note Delays the next random-frame switch a full LOOP_SWITCH_MS out from
  *       now, so the current frame stays visible for one full interval
  *       before the loop starts picking new ones.
@@ -334,6 +387,7 @@ static void handle_invert_cmd(const char *payload) {
 static void handle_resume_cmd(const char *payload) {
   (void)payload;
   s_pingpong_enabled = false;
+  s_stripcolor_enabled = false;
   s_frame_switch_us = now_us();
   s_loop_enabled = true;
 }
@@ -407,7 +461,7 @@ static void handle_pingpong_enable_cmd(const char *payload) {
 /** @brief Sets the ping-pong ball color (packed 0xRRGGBB, e.g. 16711680 = red). */
 static void handle_pingpong_ball_color_cmd(const char *payload) {
   int val;
-  if (parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val)) {
+  if (parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val)) {
     s_pingpong_ball_color = (uint32_t)val;
   } else {
     report_error("Rejected PPC payload '%s' (must be a hex RGB color, e.g. FF0000, 000000-FFFFFF)",
@@ -418,11 +472,63 @@ static void handle_pingpong_ball_color_cmd(const char *payload) {
 /** @brief Sets the ping-pong background color (packed 0xRRGGBB). */
 static void handle_pingpong_bg_color_cmd(const char *payload) {
   int val;
-  if (parse_int_payload_base(payload, 0, PINGPONG_MAX_COLOR, 16, &val)) {
+  if (parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val)) {
     s_pingpong_bg_color = (uint32_t)val;
   } else {
     report_error("Rejected PPK payload '%s' (must be a hex RGB color, e.g. 0000FF, 000000-FFFFFF)",
                  payload ? payload : "(null)");
+  }
+}
+
+/**
+ * @brief Parses an SCL payload: RGB_STRIP_COUNT back-to-back 6-hex-digit
+ *        RRGGBB colors, no separators (e.g. "FF000000FF000000FF" for
+ *        strip 0 = red, strip 1 = green, strip 2 = blue), in strip order.
+ * @param out Only written (all RGB_STRIP_COUNT entries) on success.
+ * @return true if the payload was exactly the right length and every chunk
+ *         was a valid hex color.
+ */
+static bool parse_stripcolor_payload(const char *payload, uint32_t out[RGB_STRIP_COUNT]) {
+  if (!payload || strlen(payload) != RGB_STRIP_COUNT * 6) return false;
+  for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
+    char chunk[7];
+    memcpy(chunk, payload + i * 6, 6);
+    chunk[6] = '\0';
+    int val;
+    if (!parse_int_payload_base(chunk, 0, RGB_COLOR_MAX, 16, &val)) return false;
+    out[i] = (uint32_t)val;
+  }
+  return true;
+}
+
+/**
+ * @brief Enables/disables strip-color-rotate mode ("SCR1"/"SCR0"). Pauses
+ *        the loop like any other manual command; disabling does *not*
+ *        auto-resume it (matches how turning off ping-pong doesn't either)
+ *        -- use "AUT" for that.
+ */
+static void handle_stripcolor_enable_cmd(const char *payload) {
+  int val;
+  if (!parse_int_payload(payload, 0, 1, &val)) {
+    report_error("Rejected SCR payload '%s' (must be 0 or 1)", payload ? payload : "(null)");
+    return;
+  }
+  s_stripcolor_enabled = (val != 0);
+  if (s_stripcolor_enabled) {
+    s_stripcolor_offset = 0;
+    s_stripcolor_tick_us = now_us();
+    s_loop_enabled = false;
+  }
+}
+
+/** @brief Sets the three strip colors (see parse_stripcolor_payload()) -- doesn't itself enable strip-color-rotate mode, use "SCR1" for that. */
+static void handle_stripcolor_colors_cmd(const char *payload) {
+  uint32_t colors[RGB_STRIP_COUNT];
+  if (parse_stripcolor_payload(payload, colors)) {
+    memcpy(s_stripcolor, colors, sizeof(s_stripcolor));
+  } else {
+    report_error("Rejected SCL payload '%s' (must be %u hex digits: %u RRGGBB colors back-to-back)",
+                 payload ? payload : "(null)", (unsigned)(RGB_STRIP_COUNT * 6), (unsigned)RGB_STRIP_COUNT);
   }
 }
 
@@ -435,6 +541,7 @@ static void handle_pingpong_bg_color_cmd(const char *payload) {
  */
 static void resume_from_disconnect(void) {
   s_pingpong_enabled = false;
+  s_stripcolor_enabled = false;
   enter_loop_mode_with_frame(CONNECT_FIRST_FRAME);
   s_link_lost_indicator = false;
 }
@@ -582,6 +689,24 @@ static uint16_t pick_random_frame(void) {
 }
 
 /**
+ * @brief Shared tail of render_tick()'s two push paths (rgb_strip_show()
+ *        and rgb_strip_show_channels()) -- edge-triggers the failure report
+ *        (called every RENDER_TICK_MS, so logging every single repeated
+ *        failure while a fault persists would flood the log topic; only
+ *        the onset of a run of failures is actually new information).
+ */
+static void report_strip_result(esp_err_t err) {
+  if (err != ESP_OK) {
+    if (!s_strip_fault_reported) {
+      s_strip_fault_reported = true;
+      report_error("rgb_strip_show failed: %s", esp_err_to_name(err));
+    }
+  } else {
+    s_strip_fault_reported = false;
+  }
+}
+
+/**
  * @brief Advances the loop/blink/rotation/indicator timers and pushes the
  *        resulting frame out to the LED strips. Called once per
  *        frame_mngr_task loop iteration (every RENDER_TICK_MS).
@@ -633,6 +758,17 @@ static void render_tick(void) {
       s_pingpong_pos = (uint16_t)next;
       s_pingpong_tick_us = t;
     }
+  } else if (s_stripcolor_enabled) {
+    // Strip-color rotation: which s_stripcolor[] entry goes to which strip
+    // shifts by one position, wrapping. Reuses "ROT"'s own value as the
+    // interval, same fallback-if-zero pattern as ping-pong above.
+    uint32_t interval_ms = s_current_frame.frame_rot_speed_ms > 0
+                                ? s_current_frame.frame_rot_speed_ms
+                                : STRIPCOLOR_DEFAULT_STEP_MS;
+    if ((t - s_stripcolor_tick_us) >= (int64_t)interval_ms * 1000) {
+      s_stripcolor_offset = (uint8_t)((s_stripcolor_offset + 1) % RGB_STRIP_COUNT);
+      s_stripcolor_tick_us = t;
+    }
   } else if (s_current_frame.frame_rot_speed_ms > 0 &&
              (t - s_rotate_tick_us) >= (int64_t)s_current_frame.frame_rot_speed_ms * 1000) {
     // Current frame's own rotation (marquee shift of the pixel buffer), in
@@ -653,6 +789,8 @@ static void render_tick(void) {
 
   // Compose: the indicator overlay wins outright when raised (full-intensity
   // yellow blink, ignoring brightness/rotate/blink settings underneath);
+  // strip-color-rotate mode is the one case that needs a different buffer
+  // per strip instead of one buffer mirrored to all three (see below);
   // otherwise render the current frame with rotate + brightness, gated off
   // entirely during a blink's "off" phase.
   if (s_link_lost_indicator) {
@@ -663,6 +801,19 @@ static void render_tick(void) {
     }
   } else if (!s_blink_on) {
     memset(s_render_buf, 0, sizeof(s_render_buf));
+  } else if (s_stripcolor_enabled) {
+    uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
+    const uint8_t *channels[RGB_STRIP_COUNT];
+    for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
+      uint32_t color = s_stripcolor[(i + s_stripcolor_offset) % RGB_STRIP_COUNT];
+      uint8_t r = (uint8_t)((uint8_t)(color >> 16) * brightness / 100);
+      uint8_t g = (uint8_t)((uint8_t)(color >> 8)  * brightness / 100);
+      uint8_t b = (uint8_t)((uint8_t)(color)       * brightness / 100);
+      fill_solid(s_stripcolor_buf[i], r, g, b);
+      channels[i] = s_stripcolor_buf[i];
+    }
+    report_strip_result(rgb_strip_show_channels(channels, RGB_STRIP_BYTES_PER_STRIP));
+    return;
   } else if (s_pingpong_enabled) {
     uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
     fill_pingpong(s_render_buf, brightness);
@@ -676,13 +827,5 @@ static void render_tick(void) {
     }
   }
 
-  esp_err_t err = rgb_strip_show(s_render_buf, sizeof(s_render_buf));
-  if (err != ESP_OK) {
-    if (!s_strip_fault_reported) {
-      s_strip_fault_reported = true;
-      report_error("rgb_strip_show failed: %s", esp_err_to_name(err));
-    }
-  } else {
-    s_strip_fault_reported = false;
-  }
+  report_strip_result(rgb_strip_show(s_render_buf, sizeof(s_render_buf)));
 }

@@ -12,9 +12,12 @@ typedef struct {
   uint32_t frame_rot_speed_ms;  /**< Current frame rotation speed in milliseconds */
 } frame_t;
 
+/** @brief Must comfortably fit the longest payload send_cmd() ever copies into it -- see its own doc comment for why this has to be a value, not a pointer. */
+#define FRAME_CMD_PAYLOAD_MAX 32
+
 typedef struct {
-  char cmd[4];                  /**< Command string (e.g., "FRM", "BRI", "BLK", "ROT") */
-  void *payload;                /**< Payload associated with the command */
+  char cmd[4];                          /**< Command string (e.g., "FRM", "BRI", "BLK", "ROT") */
+  char payload[FRAME_CMD_PAYLOAD_MAX];  /**< Payload associated with the command, always NUL-terminated (empty string if none) */
 } frame_cmd_t;
 
 /** @brief Snapshot of frame_mngr's current display/loop state (e.g. for an SMS status report). */

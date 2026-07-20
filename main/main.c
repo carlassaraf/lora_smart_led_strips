@@ -62,6 +62,8 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "PPC") == 0) return "set ping-pong ball color";
   if (strcmp(cmd, "PPK") == 0) return "set ping-pong background color";
   if (strcmp(cmd, "OUT") == 0) return "set LED output state";
+  if (strcmp(cmd, "SCR") == 0) return "enable/disable strip-color-rotate mode";
+  if (strcmp(cmd, "SCL") == 0) return "set strip colors";
   return "unknown command";
 }
 
