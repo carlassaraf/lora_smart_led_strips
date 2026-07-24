@@ -1,8 +1,9 @@
 /**
  * @file rgb_strip.h
  * @brief Drives 3 addressable RGB LED strips (GPIO25/26/27 by default) over
- *        RMT, in lock-step: one call pushes the same pixel buffer to all
- *        three strips.
+ *        RMT: rgb_strip_show() pushes one pixel buffer mirrored to all three
+ *        strips in lock-step; rgb_strip_show_channels() pushes a different
+ *        buffer to each.
  *
  * WS2811-family strips at 800kHz share the WS2812 bit timing, so this uses
  * the same RMT bytes-encoder waveform as ESP-IDF's own led_strip example
@@ -46,6 +47,21 @@ esp_err_t rgb_strip_init(void);
  * @return ESP_OK, ESP_ERR_INVALID_ARG, or an rmt_transmit()/rmt_tx_wait_all_done() error.
  */
 esp_err_t rgb_strip_show(const uint8_t *pixels, size_t len);
+
+/**
+ * @brief Push a different pixel buffer to each strip, instead of mirroring
+ *        one buffer to all of them (see rgb_strip_show()).
+ *
+ * @param pixels Array of ::RGB_STRIP_COUNT buffer pointers, one per strip in
+ *               the same order as the configured GPIOs; each in the same
+ *               per-LED wire byte order rgb_strip_show() expects.
+ * @param len    Must equal ::RGB_STRIP_BYTES_PER_STRIP -- the length of
+ *               *each* buffer in `pixels`, not their combined size.
+ * @return ESP_OK, ESP_ERR_INVALID_ARG, or the first rmt_transmit()/
+ *         rmt_tx_wait_all_done() error encountered (every channel is still
+ *         attempted regardless, same as rgb_strip_show()).
+ */
+esp_err_t rgb_strip_show_channels(const uint8_t *const pixels[RGB_STRIP_COUNT], size_t len);
 
 #ifdef __cplusplus
 }

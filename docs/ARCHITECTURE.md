@@ -157,9 +157,15 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 - **Trigger**: texting `CELLULAR_SMS_TRIGGER` (default `STA`, same command
   as MQTT's, case-insensitive, exact match after trimming) gets the full
   compact status
-  report (`build_status_report()` — frame/brightness/blink/rotation/mode,
-  link status, signal, 12V-rail power sense, LED indicator state, frame counts; kept
-  under 160 chars, a single SMS segment).
+  report (`build_status_report()` — frame/brightness/blink/rotation/mode
+  (`LOOP`/`PPG`/`SCR`/`MANUAL` -- see `mode_label()`), link status, signal,
+  12V-rail power sense, LED indicator state, data-connection (`NET`) state,
+  frame counts; kept under 160 chars, a single SMS segment, which is
+  deliberately why it does *not* include the ping-pong/strip-color-rotate
+  colors themselves -- just which of those modes is active. Those colors,
+  plus the SIM balance (§3.11) once known, are only in the full-sentence
+  MQTT report (`build_status_report_verbose()`, via `STA` over MQTT or
+  `cellular_publish_status()`), which has no such length constraint.
 - **Commands**: anything else is parsed with the *same* 3-char grammar as
   MQTT (case-insensitive, since SMS is typically hand-typed) and routed
   through `frame_mngr_cmd_dispatch()` / the `NET` handler / the `OUT`
@@ -518,6 +524,43 @@ reveals whatever was already there.
   colors, reusing existing validated commands wherever possible instead of
   inventing new ones.
 
+#### 4.1.2 Strip-color-rotate mode
+
+Each of the `RGB_STRIP_COUNT` (3) physical strip outputs shows one
+full-strip solid color instead of all three mirroring the same stored
+frame, enabled by `SCR1` / disabled by `SCR0` (`s_stripcolor_enabled`).
+Same render-time-substitution shape as ping-pong — never touches
+`s_current_frame.frame_data` — but it's the one mode that needs a genuinely
+different push path: `rgb_strip_show()` always mirrors one buffer to every
+strip, so this is composed as `RGB_STRIP_COUNT` separate solid-color
+buffers and pushed with `rgb_strip_show_channels()` instead (§5) — every
+other mode/overlay in this file still uses the single shared `s_render_buf`
+and `rgb_strip_show()`.
+
+- **Colors**: `SCL` sets all three at once, as a single payload of
+  `RGB_STRIP_COUNT * 6` hex digits — `RGB_STRIP_COUNT` back-to-back
+  `RRGGBB` chunks, no separators, in strip order (e.g. `FF000000FF000000FF`
+  = strip 0 red, strip 1 green, strip 2 blue). One command carrying all
+  three, rather than one per strip, since they're always meant to be set
+  together. `parse_stripcolor_payload()` is the single source of truth for
+  this format, shared between `cmd_payload_is_valid()`'s synchronous
+  pre-validation and the handler that actually applies it — same
+  reuse-not-duplicate pattern `cmd_payload_is_valid()` follows for every
+  other command. `SCL` only sets `s_stripcolor[]`; it doesn't itself enable
+  the mode (use `SCR1` for that), so colors can be staged before switching
+  into it.
+- **Rotation, brightness, blink are not separate settings** — same reuse as
+  ping-pong: `ROT` is the rotation interval (falling back to
+  `STRIPCOLOR_DEFAULT_STEP_MS` if currently 0), `BRI`/`BLK` apply exactly as
+  they do to a stored frame. Rotating means which `s_stripcolor[]` entry
+  goes to which strip shifts by one position (`s_stripcolor_offset`,
+  wrapping) — the colors themselves don't change, just their assignment to
+  strips.
+- **Mutually exclusive with the loop**, same as any manual command (`SCR1`
+  sets `s_loop_enabled = false`). `SCR0` does *not* auto-resume the loop
+  (matches ping-pong's `PPG0`) — `AUT` is the only thing that both resumes
+  the loop and clears strip-color-rotate mode.
+
 ### 4.2 Command table
 
 | Command | Effect | Payload |
@@ -527,10 +570,12 @@ reveals whatever was already there.
 | `BLK` | Set blink interval (0 = off) | integer, 0..3,600,000 ms |
 | `ROT` | Set rotation/marquee speed (0 = off) | integer, 0..3,600,000 ms |
 | `INV` | Flip rotation direction, from the current offset onward | none |
-| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong mode | none |
+| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong and strip-color-rotate mode | none |
 | `PPG` | Enable/disable ping-pong mode (§4.1.1) | `0` or `1` |
 | `PPC` | Set ping-pong ball color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
 | `PPK` | Set ping-pong background color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
+| `SCR` | Enable/disable strip-color-rotate mode (§4.1.2) | `0` or `1` |
+| `SCL` | Set the three strip colors | hex, 3x `RRGGBB` back-to-back (18 digits) |
 | `CON` | Internal only — lower the disconnected overlay | none |
 | `DIS` | Internal only — raise the disconnected overlay | none |
 
@@ -546,19 +591,29 @@ Runs every 100ms (`RENDER_TICK_MS`) from `frame_mngr_task`: advances the
 loop/blink/rotation/indicator timers, composes the final pixel buffer
 (indicator overlay wins outright when raised; otherwise the current frame
 with brightness scaling and rotation offset applied), and pushes it via
-`rgb_strip_show()`. A strip-write failure is reported (§3.5's error
-callback) once at onset of a run of failures, not on every single 100ms
-tick, to avoid flooding the MQTT log topic during a persistent fault.
+`rgb_strip_show()` — except strip-color-rotate mode (§4.1.2), the one case
+that composes `RGB_STRIP_COUNT` separate buffers and pushes them with
+`rgb_strip_show_channels()` instead, returning early once it has (the two
+push paths share `report_strip_result()` for the failure-reporting logic
+below, so this doesn't fork the actual reporting behavior). A strip-write
+failure is reported (§3.5's error callback) once at onset of a run of
+failures, not on every single 100ms tick, to avoid flooding the MQTT log
+topic during a persistent fault.
 
 ## 5. Component: `rgb_strip`
 
 Thin driver: one RMT TX channel + WS2812-style byte encoder per configured
-GPIO (default GPIO 25/26/27, `RGB_STRIP_GPIO_0/1/2`), all three pushed the
-same pixel buffer in lock-step on every `rgb_strip_show()` call. No external
-managed component — reuses the same waveform approach as ESP-IDF's own
-`led_strip` example. On a per-channel transmit failure, it resets that one
-RMT channel (`rmt_disable`/`rmt_enable`) rather than giving up, since a
-wedged channel has been observed in practice (§9).
+GPIO (default GPIO 25/26/27, `RGB_STRIP_GPIO_0/1/2`). No external managed
+component — reuses the same waveform approach as ESP-IDF's own `led_strip`
+example. On a per-channel transmit failure, it resets that one RMT channel
+(`rmt_disable`/`rmt_enable`) rather than giving up, since a wedged channel
+has been observed in practice (§9). Two ways to push a frame, both sharing
+the same per-channel transmit/error-recovery logic (`show_one_channel()`):
+`rgb_strip_show()` mirrors one buffer to all three strips in lock-step (the
+common case — every `frame_mngr` mode except one); `rgb_strip_show_channels()`
+pushes a different buffer to each strip, for strip-color-rotate mode
+(§4.1.2), the one case where the three outputs genuinely need to show
+different things.
 
 ## 6. Component: `frame_partition`
 
@@ -606,6 +661,8 @@ current stays within a voltage the ADC pin can safely see.
 | `PPG` | `0`/`1` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
 | `PPC` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
 | `PPK` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
+| `SCR` | `0`/`1` | ✓ | ✓ | `frame_mngr` (§4.1.2) |
+| `SCL` | hex, 3x `RRGGBB` (18 digits) | ✓ | ✓ | `frame_mngr` (§4.1.2) |
 | `STA` | none | ✓ | ✓ (exact word) | `cellular` (status report) |
 | `NET` | `0`/`1` | ✓ (real-time for `0`) | ✓ (real-time for `1`) | `cellular` (§3.8) |
 | `OUT` | `0`/`1` | ✓ | ✓ | `led_indicator` (§3.9) |

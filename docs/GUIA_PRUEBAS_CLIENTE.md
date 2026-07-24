@@ -47,14 +47,20 @@ Al ser un broker público sin autenticación, cualquiera que conozca el nombre d
 | `PPG` | Activa/desactiva el modo "ping-pong" (unos pixeles rebotando de un extremo al otro) | `0` = desactivar, `1` = activar | MQTT y SMS |
 | `PPC` | Color de la pelotita en modo ping-pong | Color en hexadecimal, `000000` a `FFFFFF` (ej. `FF0000` = rojo) | MQTT y SMS |
 | `PPK` | Color de fondo en modo ping-pong | Color en hexadecimal, mismo formato que `PPC` (ej. `0000FF` = azul) | MQTT y SMS |
+| `SCR` | Activa/desactiva el modo "colores rotativos" (cada una de las 3 salidas muestra un color sólido distinto, y van rotando entre salidas) | `0` = desactivar, `1` = activar | MQTT y SMS |
+| `SCL` | Los tres colores del modo "colores rotativos" | Tres colores en hexadecimal, uno tras otro sin separadores (18 caracteres en total), ej. `FF000000FF000000FF` = rojo, verde, azul | MQTT y SMS |
 
 Cualquier comando con un valor fuera de rango, mal escrito, o que no exista, es rechazado (no produce ningún cambio).
 
-Al enviar cualquiera de los comandos `FRM`, `BRI`, `BLK`, `ROT`, `INV` o `PPG1`, el modo automático se pausa hasta que se envíe `AUT` (o el dispositivo se reinicie).
+Al enviar cualquiera de los comandos `FRM`, `BRI`, `BLK`, `ROT`, `INV`, `PPG1` o `SCR1`, el modo automático se pausa hasta que se envíe `AUT` (o el dispositivo se reinicie).
 
 ### Sobre el modo `PPG` (ping-pong)
 
 La velocidad la controla `ROT` (mismo comando que la rotación de frames), y el brillo/parpadeo los controlan `BRI`/`BLK`, igual que con cualquier frame. `PPG0` no reanuda el modo automático por sí solo (usar `AUT` para eso) — pero si el modo automático estaba pausado por otro motivo antes de activar `PPG1`, y luego se pierde y recupera la conexión, el ping-pong sigue rebotando (no se apaga solo por una desconexión).
+
+### Sobre el modo `SCR` (colores rotativos)
+
+Cada una de las 3 salidas (tiras) muestra un color sólido fijo — los tres colores se cargan con `SCL` antes o después de activar el modo. Cada cierto tiempo, los colores rotan de una salida a la siguiente. La velocidad de rotación la controla `ROT` (mismo comando que la rotación de frames), y el brillo/parpadeo los controlan `BRI`/`BLK`, igual que con cualquier frame o el modo ping-pong. `SCR0` no reanuda el modo automático por sí solo (usar `AUT` para eso).
 
 ### Sobre el comando `NET`
 
@@ -97,3 +103,4 @@ Esto permite monitorear el estado de conectividad sin necesidad de estar revisan
 12. **Aviso de encendido**: reiniciar el dispositivo (o darle energía) y verificar que llegue el SMS "Device booted up".
 13. **Bloqueo/desbloqueo remoto**: con el dispositivo conectado, enviar `NET0` por MQTT y verificar que se corte la conexión (dejará de responder por MQTT). Luego enviar `NET1` por SMS y verificar que se reconecte en pocos segundos.
 14. **Modo ping-pong**: enviar `PPG1` y verificar que unos pixeles empiecen a rebotar de un extremo al otro de la tira. Probar `ROT100` (más rápido) y `ROT1000` (más lento). Probar `PPCFF0000` (pelotita roja) y `PPK0000FF` (fondo azul). Enviar `PPG0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo ping-pong se desactive y retome el modo automático.
+15. **Modo colores rotativos**: enviar `SCLFF000000FF000000FF` (rojo/verde/azul) y luego `SCR1`, y verificar que cada tira muestre un color sólido distinto. Probar `ROT2000` y verificar que los colores roten de una tira a la siguiente cada 2 segundos. Probar `BRI50` y verificar que baje el brillo de las tres tiras por igual. Enviar `SCR0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo se desactive y retome el modo automático.
