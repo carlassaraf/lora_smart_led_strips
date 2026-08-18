@@ -3,7 +3,7 @@ menu "LED Indicator"
     config LED_INDICATOR_GPIO
         int "GPIO used as output to indicate device's activity"
         range 0 39
-        default 0
+        default 33
         help
           GPIO driving the status indicator LED.
 

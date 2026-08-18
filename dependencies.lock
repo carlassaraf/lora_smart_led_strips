@@ -22,7 +22,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.0.2
+    version: 6.0.0
 direct_dependencies:
 - espressif/esp_modem
 - espressif/mqtt

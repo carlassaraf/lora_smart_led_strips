@@ -5,6 +5,12 @@
  *        "device is alive" signal independent of cellular/MQTT connectivity),
  *        and can otherwise be toggled remotely via the "OUT" command (MQTT
  *        and SMS, see cellular.c's dispatch).
+ *
+ * @note The GPIO is also forced low as early as possible during boot -- well
+ *       before led_indicator_init() below ever runs -- by a 2nd-stage
+ *       bootloader hook (bootloader_components/led_gpio_hook/hooks.c), so it
+ *       never floats/glows during the gap between power-on and this
+ *       component's own init. See LED_INDICATOR_GPIO_BOOT_HOOK_NUM.
  */
 
 #ifndef LED_INDICATOR_H
@@ -15,6 +21,15 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/** GPIO number the bootloader hook (bootloader_components/led_gpio_hook)
+ *  hardcodes -- the bootloader-stage build doesn't see Kconfig, so it can't
+ *  just read CONFIG_LED_INDICATOR_GPIO the way the rest of this component
+ *  does. Kept here as the one place both sides reference: the hook's source
+ *  includes this header (see its CMakeLists.txt's PRIV_INCLUDE_DIRS), and
+ *  led_indicator.c statically asserts this matches CONFIG_LED_INDICATOR_GPIO
+ *  on every app build. Update both if the wiring ever changes. */
+#define LED_INDICATOR_GPIO_BOOT_HOOK_NUM 33
 
 /**
  * @brief Configures CONFIG_LED_INDICATOR_GPIO as an output (initially off)

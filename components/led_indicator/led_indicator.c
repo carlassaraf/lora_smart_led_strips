@@ -9,6 +9,14 @@
 
 static const char *TAG = "led_indicator";
 
+/* Keeps bootloader_components/led_gpio_hook's hardcoded pin number (which
+ * can't just read CONFIG_LED_INDICATOR_GPIO -- see LED_INDICATOR_GPIO_BOOT_HOOK_NUM's
+ * doc comment) from silently drifting out of sync with this component's own
+ * Kconfig-driven pin. */
+_Static_assert(CONFIG_LED_INDICATOR_GPIO == LED_INDICATOR_GPIO_BOOT_HOOK_NUM,
+               "CONFIG_LED_INDICATOR_GPIO changed -- update LED_INDICATOR_GPIO_BOOT_HOOK_NUM "
+               "in led_indicator.h (and bootloader_components/led_gpio_hook/hooks.c) to match");
+
 static bool s_state = false;
 
 static void set_state(bool on) {
