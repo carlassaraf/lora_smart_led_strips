@@ -125,9 +125,10 @@ static bool                     s_deliberate_suspend = false;
  *  loss of anything and would otherwise send a confusing "Connection lost"
  *  notification before the device ever connected once. */
 static bool                     s_ever_connected = false;
-/** Sends the one-time "Device booted up" SMS from the first free COMMAND-mode
- *  window in SV_CONNECT (see check_sms()) rather than at boot itself, since
- *  the modem isn't guaranteed responsive yet that early. */
+/** Sends the one-time "Device booted up" SMS (plain text, no balance
+ *  figures) from the first free COMMAND-mode window in SV_CONNECT (see
+ *  check_sms()) rather than at boot itself, since the modem isn't
+ *  guaranteed responsive yet that early. */
 static bool                     s_boot_notified = false;
 /** Set when giving up after CELLULAR_MAX_RESET_CYCLES; consumed (SMS sent)
  *  from the next SV_CONNECT window rather than immediately -- right after a
@@ -367,61 +368,28 @@ static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
  * @brief Builds the "STA" SMS reply body: current display/loop state (from
  *        frame_mngr, a deliberate exception to this component otherwise
  *        being topic/content-agnostic -- a status report is inherently
- *        cross-cutting), fresh signal/registration readings (we're already
- *        in command mode here, so no extra cost to ask), and frame storage
- *        stats.
- * @param link_status Caller-supplied label for the connection context this
- *        check is running in -- PPP/MQTT are necessarily both down at the
- *        exact instant any SMS check runs (COMMAND mode has no live PPP
- *        session by definition), so this can't be read back live; currently
- *        always "RECONNECTING", check_sms()'s only remaining caller
- *        (SV_CONNECT, a real outage in progress -- the actual point of this
- *        feature).
+ *        cross-cutting) and frame storage stats. Deliberately omits link/
+ *        signal and balance figures -- those belong to build_status_report_verbose()'s
+ *        MQTT report instead; this one stays a pure frame/display snapshot.
  * @note Called from supervisor_task(), synchronously, from within check_sms().
  */
-static void build_status_report(char *buf, size_t buf_size, const char *link_status) {
+static void build_status_report(char *buf, size_t buf_size) {
     frame_mngr_status_t fm;
     frame_mngr_get_status(&fm);
-
-    int rssi = 0, ber = 0, reg_state = -1;
-    esp_modem_get_signal_quality(s_dce, &rssi, &ber);
-    esp_modem_get_network_registration_state(s_dce, &reg_state);
 
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
 
-    /* "\nSALDO=$" (8) + up to sizeof(s_balance_credito)-1 (15) + "/" (1) +
-     * up to sizeof(s_balance_data_gb)-1 (15) + "GB" (2) + NUL (1) = 42
-     * worst case -- sized with headroom so -Wformat-truncation can prove
-     * this snprintf never truncates. */
-    char balance_line[48] = "";
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-    if (s_balance_known) {
-        snprintf(balance_line, sizeof(balance_line), "\nSALDO=$%s/%sGB", s_balance_credito, s_balance_data_gb);
-    }
-#endif
-
-    /* Ping-pong/strip-color mode is distinguished via MODE below (PPG/SCR
-     * vs. LOOP/MANUAL), but their actual colors are deliberately left out
-     * of this compact report -- real SMS-segment budget (this is meant to
-     * stay under ~160 chars, a single segment) for information that's
-     * usually not what's being asked about via the backup channel. Full
-     * detail either way is in the verbose MQTT report. */
-
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
-             "LINK=%s RSSI=%d REG=%d\n"
-             "PWR=%dmV/%dmA LED=%s NET=%s\n"
-             "FRAMES=%u/%u%s",
+             "PWR=%dmV/%dmA LED=%s\n"
+             "FRAMES=%u/%u",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
-             mode_label(&fm),
-             link_status, rssi, reg_state,
+             fm.loop_enabled ? "LOOP" : "MANUAL",
              pwr_mv, pwr_ma,
              led_indicator_get_state() ? "ON" : "OFF",
-             cellular_data_enabled() ? "ON" : "OFF",
-             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
-             balance_line);
+             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
 /** @brief Plain-English name for an esp_modem network registration state code. */
@@ -452,8 +420,8 @@ static void build_status_report_verbose(char *buf, size_t buf_size, const char *
     int pwr_ma = power_sense_calc_ma(pwr_mv);
 
     /* " Balance: $" (11) + up to 15 + " credito, " (10) + up to 15 +
-     * "GB data." (8) + NUL (1) = 60 worst case -- see build_status_report()'s
-     * balance_line for why this is sized with headroom rather than exactly. */
+     * "GB data." (8) + NUL (1) = 60 worst case -- sized with headroom so
+     * -Wformat-truncation can prove this snprintf never truncates. */
     char balance_line[72] = "";
 #if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
     if (s_balance_known) {
@@ -685,12 +653,11 @@ static bool parse_balance_reply(const char *body, char *credito, size_t credito_
  *       CELLULAR_BALANCE_SMS_NUMBER -- this is a reply to a query *we*
  *       sent, not an inbound command, so it's processed regardless of
  *       is_trusted_sender().
- * @note Doesn't itself notify anyone -- if "Device booted up" is still
- *       pending, attempt_boot_notification() folds this into that one SMS
- *       once it's ready to send; if boot has *already* gone out (this
- *       reply arrived later than that), it sends its own standalone
- *       follow-up below instead, so the balance is never lost, just
- *       reported via whichever path is still available for it.
+ * @note Doesn't itself notify anyone -- the boot notification never reports
+ *       balance (see attempt_boot_notification()); this just latches the
+ *       figures for build_status_report_verbose()'s MQTT status report (the
+ *       on-demand STA SMS reply is a pure frame/display snapshot and never
+ *       includes balance -- see build_status_report()).
  */
 static void handle_balance_reply(const char *body) {
     char credito[16], data_gb[16];
@@ -702,55 +669,21 @@ static void handle_balance_reply(const char *body) {
     strlcpy(s_balance_data_gb, data_gb, sizeof(s_balance_data_gb));
     s_balance_known = true;
     ESP_LOGI(TAG, "Balance: $%s credito, %sGB data", s_balance_credito, s_balance_data_gb);
-
-    if (s_boot_notified) {
-        /* "Balance: $" (10) + up to 15 + " credito, " (10) + up to 15 +
-         * "GB data" (7) + NUL (1) = 58 worst case -- headroom for the same
-         * reason as build_status_report()'s balance_line. */
-        char report[72];
-        snprintf(report, sizeof(report), "Balance: $%s credito, %sGB data", s_balance_credito, s_balance_data_gb);
-        notify_numbers(report);
-    }
 }
-
-/** Counts attempts at the boot notification while waiting for the balance
- *  reply so it can be combined into one SMS -- see
- *  attempt_boot_notification(). Bounded by
- *  CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS so a slow/failed carrier reply can't
- *  delay "Device booted up" indefinitely. */
-static uint8_t s_boot_wait_attempts = 0;
 #endif // CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
 
 /**
- * @brief Attempts the one-time "Device booted up" notification. When
- *        CELLULAR_BALANCE_CHECK_ENABLED, waits up to
- *        CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS total calls for the SIM
- *        balance reply first so both can go out as a single SMS ("Device
- *        booted up. Balance: ...") instead of two.
+ * @brief Sends the one-time "Device booted up" notification (plain text,
+ *        no balance figures -- see CELLULAR_BALANCE_CHECK_ENABLED for where
+ *        the SIM balance is reported instead: build_status_report_verbose()'s
+ *        MQTT status report).
  * @note The single place both of s_boot_notified's callers (SV_CONNECT's
  *       free window and notify_connected_if_pending()) go through, so they
- *       share one wait budget and one combine-or-not decision instead of
- *       racing into two different versions of the same one-shot message.
- *       If the balance reply arrives after this already gave up and sent
- *       without it, handle_balance_reply() sends it as its own follow-up.
+ *       share one retry-until-success attempt instead of racing into two
+ *       sends of the same one-shot message.
  */
 static void attempt_boot_notification(void) {
     if (s_boot_notified) return;
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-    if (!s_balance_known && s_boot_wait_attempts < CONFIG_CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS) {
-        s_boot_wait_attempts++;
-        return;
-    }
-    if (s_balance_known) {
-        /* "Device booted up. Balance: $" (29) + up to 15 + " credito, " (10)
-         * + up to 15 + "GB data." (8) + NUL (1) = 78 worst case. */
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Device booted up. Balance: $%s credito, %sGB data.",
-                 s_balance_credito, s_balance_data_gb);
-        s_boot_notified = notify_numbers(msg);
-        return;
-    }
-#endif
     s_boot_notified = notify_numbers("Device booted up");
 }
 
@@ -839,12 +772,12 @@ static void delete_sms(int index) {
  *       handle_cmgl_response() intercepts those before they get here (see
  *       its own doc comment for why).
  */
-static void handle_one_sms(int index, const char *sender, const char *body, const char *link_status) {
+static void handle_one_sms(int index, const char *sender, const char *body) {
     if (!is_trusted_sender(sender)) {
         ESP_LOGW(TAG, "Ignoring SMS from untrusted sender %s", sender);
     } else if (body_matches_trigger(body)) {
-        char report[181]; /* ~155 (original, worst-case-with-balance) + ~8 for "NET=OFF" -- headroom over the ~160-char single-SMS-segment target, see build_status_report(). */
-        build_status_report(report, sizeof(report), link_status);
+        char report[161];
+        build_status_report(report, sizeof(report));
         ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
         send_sms_ts(sender, report);
     } else {
@@ -871,7 +804,7 @@ static void handle_one_sms(int index, const char *sender, const char *body, cons
  *       after the loop -- running it per-fragment (the original bug here)
  *       fails on both halves, since neither contains both markers alone.
  */
-static void handle_cmgl_response(char *resp, const char *link_status) {
+static void handle_cmgl_response(char *resp) {
     char *saveptr = NULL;
     char *line = strtok_r(resp, "\r\n", &saveptr);
 #if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
@@ -890,7 +823,7 @@ static void handle_cmgl_response(char *resp, const char *link_status) {
                 } else
 #endif
                 {
-                    handle_one_sms(index, sender, body, link_status);
+                    handle_one_sms(index, sender, body);
                 }
             }
         }
@@ -905,8 +838,6 @@ static void handle_cmgl_response(char *resp, const char *link_status) {
 
 /**
  * @brief Checks for, and replies to, a pending status-request SMS.
- * @param link_status Passed through to build_status_report() -- see its doc
- *        comment for why this can't just be read live.
  * @note Assumes the modem is *already* in COMMAND mode with no live PPP
  *       session to disturb -- free to call from SV_CONNECT (every retry
  *       attempt already passes through COMMAND mode before dialing) with
@@ -914,7 +845,7 @@ static void handle_cmgl_response(char *resp, const char *link_status) {
  *       actually up -- see cellular_set_data_enabled() ("NET0") for how to
  *       deliberately get one down first if SMS access is needed on demand.
  */
-static void check_sms(const char *link_status) {
+static void check_sms(void) {
     esp_err_t txt_err = esp_modem_sms_txt_mode(s_dce, true);
     esp_err_t cs_err = esp_modem_sms_character_set(s_dce);
     ESP_LOGI(TAG, "Checking for SMS (txt_mode=%s, charset=%s)...",
@@ -922,7 +853,7 @@ static void check_sms(const char *link_status) {
     char resp[CONFIG_ESP_MODEM_C_API_STR_MAX];
     if (esp_modem_at_raw(s_dce, "AT+CMGL=\"REC UNREAD\"\r", resp, "OK", "ERROR", 10000) == ESP_OK) {
         ESP_LOGI(TAG, "AT+CMGL response: [%s]", resp);
-        handle_cmgl_response(resp, link_status);
+        handle_cmgl_response(resp);
     } else {
         ESP_LOGW(TAG, "SMS check: AT+CMGL failed");
     }
@@ -1097,10 +1028,9 @@ static void supervisor_task(void *arg) {
              * notification above -- both face the same "is the modem/network
              * ready yet" uncertainty and both already retry every pass until
              * they succeed, so there's nothing to gain by serializing one
-             * behind the other. attempt_boot_notification() is what actually
-             * waits for s_balance_known before sending, up to
-             * CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS -- gating the query itself
-             * on s_boot_notified would deadlock against that wait. */
+             * behind the other. The reply just latches into s_balance_known
+             * for the MQTT status report to pick up -- see
+             * handle_balance_reply(). */
             if (!s_balance_requested) {
                 s_balance_requested = (send_balance_request() == ESP_OK);
             }
@@ -1109,7 +1039,7 @@ static void supervisor_task(void *arg) {
             /* Free while we're here anyway -- no PPP session up yet to
              * disturb, and this runs on every retry, i.e. exactly when the
              * connection is broken and an SMS backup channel matters most. */
-            check_sms("RECONNECTING");
+            check_sms();
 
             bool data_disabled =
 #if CONFIG_CELLULAR_DISABLE_DATA_CONNECTION
