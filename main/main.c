@@ -56,6 +56,7 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "ROT") == 0) return "set rotation speed";
   if (strcmp(cmd, "INV") == 0) return "invert rotation direction";
   if (strcmp(cmd, "AUT") == 0) return "resume automatic loop";
+  if (strcmp(cmd, "CLR") == 0) return "restore previous scenario";
   if (strcmp(cmd, "STA") == 0) return "status request";
   if (strcmp(cmd, "NET") == 0) return "enable/disable data connection";
   if (strcmp(cmd, "PPG") == 0) return "enable/disable ping-pong mode";

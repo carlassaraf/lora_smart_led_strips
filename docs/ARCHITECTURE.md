@@ -320,6 +320,21 @@ driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
   every reset/power cycle.
 - Current state is included in both `STA` reports (§3.6, §3.10) as
   `LED=ON`/`OFF` (compact) or "LED indicator: on/off" (verbose).
+- **Forced low before `led_indicator_init()` even runs**: a 2nd-stage
+  bootloader hook (`bootloader_components/led_gpio_hook/hooks.c`,
+  `bootloader_before_init()`) drives the GPIO low at the earliest point
+  ESP-IDF exposes for custom boot code, using register-level `gpio_ll_*`
+  calls (no FreeRTOS/interrupt-allocator running yet, so `driver/gpio.h`'s
+  `gpio_config()` isn't available there) — closing the gap between power-on
+  and this component's own init, during which the pin would otherwise be
+  left floating. The bootloader-stage build doesn't see Kconfig, so the pin
+  number is hardcoded in the hook rather than read from
+  `CONFIG_LED_INDICATOR_GPIO`; `LED_INDICATOR_GPIO_BOOT_HOOK_NUM`
+  (`led_indicator.h`) is the single source of truth both sides reference,
+  with a `_Static_assert` in `led_indicator.c` catching drift between them.
+  `led_indicator_init()` takes over normally afterwards — full
+  `gpio_config()`, boot-delay timer, `OUT` command, etc. — this hook only
+  owns the pin for that initial sliver of boot time.
 
 ### 3.10 MQTT log topic, device ID & timestamps
 
@@ -432,15 +447,11 @@ proactively.
 - **Once parsed**: latched into `s_balance_credito`/`s_balance_data_gb`
   (`s_balance_known` set true, never cleared — the last known balance
   outlives the boot that fetched it rather than reverting to unknown).
-  `attempt_boot_notification()` (the single place both of `s_boot_notified`'s
-  callers go through) waits up to `CELLULAR_BOOT_BALANCE_WAIT_ATTEMPTS`
-  attempts for this before sending "Device booted up", so the common case is
-  one combined SMS — `"Device booted up. Balance: $<credito> credito,
-  <data>GB data."` — rather than two. If the reply arrives after that budget
-  is already spent (boot went out alone), `handle_balance_reply()` sends the
-  balance as its own standalone follow-up instead, so it's never lost, just
-  reported via whichever path is still available. Also folded into both
-  `STA` reports once known: `SALDO=$<credito>/<data>GB` (compact) /
+  `handle_balance_reply()` doesn't notify anyone itself — the boot
+  notification always stays a plain "Device booted up" regardless of
+  whether/when the balance reply arrives, never combined with or followed by
+  a separate balance SMS. The figures are only ever surfaced on request, via
+  both `STA` reports once known: `SALDO=$<credito>/<data>GB` (compact) /
   `Balance: $<credito> credito, <data>GB data.` (verbose) — omitted
   entirely (not a placeholder) until the first successful reply.
 
@@ -524,42 +535,22 @@ reveals whatever was already there.
   colors, reusing existing validated commands wherever possible instead of
   inventing new ones.
 
-#### 4.1.2 Strip-color-rotate mode
+#### 4.1.2 Restoring the previous scenario (`CLR`)
 
-Each of the `RGB_STRIP_COUNT` (3) physical strip outputs shows one
-full-strip solid color instead of all three mirroring the same stored
-frame, enabled by `SCR1` / disabled by `SCR0` (`s_stripcolor_enabled`).
-Same render-time-substitution shape as ping-pong — never touches
-`s_current_frame.frame_data` — but it's the one mode that needs a genuinely
-different push path: `rgb_strip_show()` always mirrors one buffer to every
-strip, so this is composed as `RGB_STRIP_COUNT` separate solid-color
-buffers and pushed with `rgb_strip_show_channels()` instead (§5) — every
-other mode/overlay in this file still uses the single shared `s_render_buf`
-and `rgb_strip_show()`.
+A single-level "undo" for scene changes, layered on top of the state
+described above. `save_scenario_snapshot()` captures `s_current_frame` plus
+the loop/rotation-direction/ping-pong state into `s_prev_scenario`
+immediately before a validated `FRM` or `PPG` is applied (`handle_frame_cmd()`
+/`handle_pingpong_enable_cmd()`) — those are the only two commands that
+change *which* scenario is showing; `BRI`/`BLK`/`ROT`/`INV`/`AUT` tweak the
+current one in place and don't touch the snapshot.
 
-- **Colors**: `SCL` sets all three at once, as a single payload of
-  `RGB_STRIP_COUNT * 6` hex digits — `RGB_STRIP_COUNT` back-to-back
-  `RRGGBB` chunks, no separators, in strip order (e.g. `FF000000FF000000FF`
-  = strip 0 red, strip 1 green, strip 2 blue). One command carrying all
-  three, rather than one per strip, since they're always meant to be set
-  together. `parse_stripcolor_payload()` is the single source of truth for
-  this format, shared between `cmd_payload_is_valid()`'s synchronous
-  pre-validation and the handler that actually applies it — same
-  reuse-not-duplicate pattern `cmd_payload_is_valid()` follows for every
-  other command. `SCL` only sets `s_stripcolor[]`; it doesn't itself enable
-  the mode (use `SCR1` for that), so colors can be staged before switching
-  into it.
-- **Rotation, brightness, blink are not separate settings** — same reuse as
-  ping-pong: `ROT` is the rotation interval (falling back to
-  `STRIPCOLOR_DEFAULT_STEP_MS` if currently 0), `BRI`/`BLK` apply exactly as
-  they do to a stored frame. Rotating means which `s_stripcolor[]` entry
-  goes to which strip shifts by one position (`s_stripcolor_offset`,
-  wrapping) — the colors themselves don't change, just their assignment to
-  strips.
-- **Mutually exclusive with the loop**, same as any manual command (`SCR1`
-  sets `s_loop_enabled = false`). `SCR0` does *not* auto-resume the loop
-  (matches ping-pong's `PPG0`) — `AUT` is the only thing that both resumes
-  the loop and clears strip-color-rotate mode.
+`CLR` (`handle_clear_cmd()`) copies that snapshot back over the live state
+and clears `s_prev_scenario_saved`. That flag is what makes this one level
+deep rather than a stack: a second `CLR` in a row finds nothing saved and is
+rejected (reported the same way an invalid payload is) — only another
+`FRM`/`PPG` arms it again. Not persisted — `s_prev_scenario` is a plain
+static, lost like everything else in this file on reboot/power loss.
 
 ### 4.2 Command table
 
@@ -570,7 +561,8 @@ and `rgb_strip_show()`.
 | `BLK` | Set blink interval (0 = off) | integer, 0..3,600,000 ms |
 | `ROT` | Set rotation/marquee speed (0 = off) | integer, 0..3,600,000 ms |
 | `INV` | Flip rotation direction, from the current offset onward | none |
-| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong and strip-color-rotate mode | none |
+| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong mode | none |
+| `CLR` | Restore the scenario running before the last `FRM`/`PPG` (§4.1.2) | none |
 | `PPG` | Enable/disable ping-pong mode (§4.1.1) | `0` or `1` |
 | `PPC` | Set ping-pong ball color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
 | `PPK` | Set ping-pong background color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
@@ -658,6 +650,7 @@ current stays within a voltage the ADC pin can safely see.
 | `ROT` | 0..3,600,000 | ✓ | ✓ | `frame_mngr` |
 | `INV` | none | ✓ | ✓ | `frame_mngr` |
 | `AUT` | none | ✓ | ✓ | `frame_mngr` |
+| `CLR` | none | ✓ | ✓ | `frame_mngr` (§4.1.2) |
 | `PPG` | `0`/`1` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
 | `PPC` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
 | `PPK` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |

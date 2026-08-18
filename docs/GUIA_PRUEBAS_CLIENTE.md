@@ -42,6 +42,7 @@ Al ser un broker público sin autenticación, cualquiera que conozca el nombre d
 | `ROT` | Activa/ajusta la velocidad de rotación (efecto marquesina) | Número entero en milisegundos (0 = sin rotación) | MQTT y SMS |
 | `INV` | Invierte el sentido de la rotación actual | No lleva valor | MQTT y SMS |
 | `AUT` | Reanuda el modo automático (el dispositivo va cambiando de frame solo), continuando con el brillo/parpadeo/rotación que estaban configurados | No lleva valor | MQTT y SMS |
+| `CLR` | Restaura el escenario (frame/brillo/parpadeo/rotación/ping-pong) que estaba activo antes del último `FRM` o `PPG` | No lleva valor | MQTT y SMS |
 | `STA` | Pide un reporte de estado (frame actual, brillo, conexión, señal, etc.) | No lleva valor | MQTT y SMS |
 | `NET` | Activa/desactiva la conexión a internet (MQTT) del dispositivo | `0` = desactivar, `1` = activar | Ver nota abajo |
 | `PPG` | Activa/desactiva el modo "ping-pong" (unos pixeles rebotando de un extremo al otro) | `0` = desactivar, `1` = activar | MQTT y SMS |
@@ -52,7 +53,11 @@ Al ser un broker público sin autenticación, cualquiera que conozca el nombre d
 
 Cualquier comando con un valor fuera de rango, mal escrito, o que no exista, es rechazado (no produce ningún cambio).
 
-Al enviar cualquiera de los comandos `FRM`, `BRI`, `BLK`, `ROT`, `INV`, `PPG1` o `SCR1`, el modo automático se pausa hasta que se envíe `AUT` (o el dispositivo se reinicie).
+### Sobre el comando `CLR`
+
+Solo `FRM` y `PPG` "guardan" un escenario anterior para poder restaurarlo — ajustes como `BRI`/`BLK`/`ROT`/`INV`/`AUT` no cuentan como cambio de escenario. `CLR` restaura el último escenario guardado y lo descarta: enviarlo dos veces seguidas la segunda vez no hace nada (se rechaza, no hay nada guardado) hasta que un nuevo `FRM` o `PPG` guarde otro. No se conserva si el dispositivo se reinicia o se corta la energía.
+
+Al enviar cualquiera de los comandos `FRM`, `BRI`, `BLK`, `ROT`, `INV` o `PPG1`, el modo automático se pausa hasta que se envíe `AUT` (o el dispositivo se reinicie).
 
 ### Sobre el modo `PPG` (ping-pong)
 
@@ -103,4 +108,4 @@ Esto permite monitorear el estado de conectividad sin necesidad de estar revisan
 12. **Aviso de encendido**: reiniciar el dispositivo (o darle energía) y verificar que llegue el SMS "Device booted up".
 13. **Bloqueo/desbloqueo remoto**: con el dispositivo conectado, enviar `NET0` por MQTT y verificar que se corte la conexión (dejará de responder por MQTT). Luego enviar `NET1` por SMS y verificar que se reconecte en pocos segundos.
 14. **Modo ping-pong**: enviar `PPG1` y verificar que unos pixeles empiecen a rebotar de un extremo al otro de la tira. Probar `ROT100` (más rápido) y `ROT1000` (más lento). Probar `PPCFF0000` (pelotita roja) y `PPK0000FF` (fondo azul). Enviar `PPG0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo ping-pong se desactive y retome el modo automático.
-15. **Modo colores rotativos**: enviar `SCLFF000000FF000000FF` (rojo/verde/azul) y luego `SCR1`, y verificar que cada tira muestre un color sólido distinto. Probar `ROT2000` y verificar que los colores roten de una tira a la siguiente cada 2 segundos. Probar `BRI50` y verificar que baje el brillo de las tres tiras por igual. Enviar `SCR0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo se desactive y retome el modo automático.
+15. **Restaurar escenario anterior**: con el modo automático corriendo, enviar `FRM5` (o `PPG1`) y luego `BRI30`/`ROT200` para modificarlo. Enviar `CLR` y verificar que vuelva exactamente al estado de antes del `FRM5`/`PPG1` (no al estado justo antes del `BRI30`/`ROT200`). Enviar `CLR` de nuevo y verificar que se rechace (no hay nada guardado).

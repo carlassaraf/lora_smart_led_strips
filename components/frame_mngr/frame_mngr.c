@@ -114,6 +114,27 @@ static int64_t       s_stripcolor_tick_us  = 0;
 static uint8_t       s_render_buf[RGB_STRIP_BYTES_PER_STRIP];
 static uint8_t       s_stripcolor_buf[RGB_STRIP_COUNT][RGB_STRIP_BYTES_PER_STRIP]; /**< One solid-color buffer per strip, used only by the branch above. */
 
+/**
+ * @brief Snapshot of everything needed to fully restore a previously-running
+ *        scenario -- see save_scenario_snapshot()/handle_clear_cmd().
+ */
+typedef struct {
+  frame_t  frame;
+  bool     loop_enabled;
+  int8_t   rotate_dir;
+  bool     pingpong_enabled;
+  uint16_t pingpong_pos;
+  int8_t   pingpong_dir;
+  uint32_t pingpong_ball_color;
+  uint32_t pingpong_bg_color;
+} frame_scenario_t;
+
+/** One level of "undo" for scene changes (FRM/PPG), restored by "CLR".
+ *  Not persisted -- lost on reboot, in-RAM only, same as the rest of this
+ *  file's state. See save_scenario_snapshot()/handle_clear_cmd(). */
+static frame_scenario_t s_prev_scenario;
+static bool             s_prev_scenario_saved = false;
+
 /** Optional sink for command-rejection diagnostics; see frame_mngr_set_error_callback(). */
 static frame_mngr_error_cb_t s_error_cb = NULL;
 
@@ -132,6 +153,7 @@ static void handle_blink_cmd(const char *payload);
 static void handle_rotate_cmd(const char *payload);
 static void handle_invert_cmd(const char *payload);
 static void handle_resume_cmd(const char *payload);
+static void handle_clear_cmd(const char *payload);
 static void handle_link_up_cmd(const char *payload);
 static void handle_link_down_cmd(const char *payload);
 static void handle_pingpong_enable_cmd(const char *payload);
@@ -158,6 +180,7 @@ static bool cmd_payload_is_valid(const char *cmd, const char *payload);
 static void report_error(const char *fmt, ...);
 static uint16_t pick_random_frame(void);
 static void load_frame_or_warn(uint16_t frame_num);
+static void save_scenario_snapshot(void);
 static inline int64_t now_us(void) { return esp_timer_get_time(); }
 
 // Command dispatch table
@@ -171,6 +194,7 @@ static const struct {
   {"ROT", handle_rotate_cmd},
   {"INV", handle_invert_cmd},
   {"AUT", handle_resume_cmd},
+  {"CLR", handle_clear_cmd},
   {"CON", handle_link_up_cmd},
   {"DIS", handle_link_down_cmd},
   {"PPG", handle_pingpong_enable_cmd},
@@ -249,6 +273,7 @@ static bool cmd_payload_is_valid(const char *cmd, const char *payload) {
   if (strcmp(cmd, "ROT") == 0) return parse_int_payload(payload, 0, CMD_MAX_INTERVAL_MS, &val);
   if (strcmp(cmd, "INV") == 0) return true;
   if (strcmp(cmd, "AUT") == 0) return true;
+  if (strcmp(cmd, "CLR") == 0) return true;
   if (strcmp(cmd, "PPG") == 0) return parse_int_payload(payload, 0, 1, &val);
   if (strcmp(cmd, "PPC") == 0) return parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val);
   if (strcmp(cmd, "PPK") == 0) return parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val);
@@ -325,6 +350,7 @@ static void frame_mngr_task(void *arg) {
 static void handle_frame_cmd(const char *payload) {
   int frame_num;
   if (parse_int_payload(payload, 1, frame_partition_frame_count(), &frame_num)) {
+    save_scenario_snapshot();
     load_frame_or_warn((uint16_t)frame_num);
     reset_rotation_phase();
     s_loop_enabled = false;
@@ -398,6 +424,37 @@ static void handle_resume_cmd(const char *payload) {
 }
 
 /**
+ * @brief Restores whatever scenario (frame + brightness/blink/rotation/loop/
+ *        ping-pong state) was running immediately before the *last*
+ *        scene-changing command -- "FRM" or "PPG" (see save_scenario_snapshot(),
+ *        called from handle_frame_cmd()/handle_pingpong_enable_cmd()).
+ *        Ordinary tweaks in between (BRI/BLK/ROT/INV/AUT) don't overwrite the
+ *        saved snapshot, so "CLR" always reaches back to the scenario that
+ *        was active before that FRM/PPG, not e.g. "state before the last BRI".
+ * @note One level only: restoring consumes the snapshot, so a second "CLR"
+ *       in a row is rejected (nothing to restore) until another FRM/PPG
+ *       saves a fresh one. In-RAM only -- lost on reboot/power loss.
+ */
+static void handle_clear_cmd(const char *payload) {
+  (void)payload;
+  if (!s_prev_scenario_saved) {
+    report_error("Rejected CLR: no previous scenario to restore");
+    return;
+  }
+  s_current_frame        = s_prev_scenario.frame;
+  s_loop_enabled          = s_prev_scenario.loop_enabled;
+  s_rotate_dir            = s_prev_scenario.rotate_dir;
+  s_pingpong_enabled      = s_prev_scenario.pingpong_enabled;
+  s_pingpong_pos          = s_prev_scenario.pingpong_pos;
+  s_pingpong_dir          = s_prev_scenario.pingpong_dir;
+  s_pingpong_ball_color   = s_prev_scenario.pingpong_ball_color;
+  s_pingpong_bg_color     = s_prev_scenario.pingpong_bg_color;
+  s_prev_scenario_saved   = false;
+  reset_render_phase();
+  s_pingpong_tick_us = now_us();
+}
+
+/**
  * @brief Reacts to the link coming up.
  *
  * Two cases:
@@ -454,6 +511,7 @@ static void handle_pingpong_enable_cmd(const char *payload) {
     report_error("Rejected PPG payload '%s' (must be 0 or 1)", payload ? payload : "(null)");
     return;
   }
+  save_scenario_snapshot();
   s_pingpong_enabled = (val != 0);
   if (s_pingpong_enabled) {
     s_pingpong_pos = 0;
@@ -679,6 +737,24 @@ static void load_frame_or_warn(uint16_t frame_num) {
   } else {
     report_error("Failed to read frame %u from partition", (unsigned)frame_num);
   }
+}
+
+/**
+ * @brief Captures everything "CLR" needs to later restore the scenario
+ *        that's about to be replaced by an incoming FRM/PPG command --
+ *        see handle_clear_cmd(). Overwrites whatever was previously saved
+ *        (only one level of history is kept).
+ */
+static void save_scenario_snapshot(void) {
+  s_prev_scenario.frame               = s_current_frame;
+  s_prev_scenario.loop_enabled        = s_loop_enabled;
+  s_prev_scenario.rotate_dir          = s_rotate_dir;
+  s_prev_scenario.pingpong_enabled    = s_pingpong_enabled;
+  s_prev_scenario.pingpong_pos        = s_pingpong_pos;
+  s_prev_scenario.pingpong_dir        = s_pingpong_dir;
+  s_prev_scenario.pingpong_ball_color = s_pingpong_ball_color;
+  s_prev_scenario.pingpong_bg_color   = s_pingpong_bg_color;
+  s_prev_scenario_saved               = true;
 }
 
 /** @brief Picks a random 1-indexed frame from the partition, excluding LOOP_EXCLUDE_FRAME. */
