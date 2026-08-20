@@ -183,4 +183,10 @@ write_frame("FRAME021.BIN", frame)
 # FRAME 22: Todo amarillo
 write_frame("FRAME022.BIN", [(255,255,0)]*NUM_LEDS)
 
-print("Listo: 22 frames generados.")
+# FRAME 23: Un pixel blanco y todo oscuro
+frame = [(255, 255, 255)]
+for i in range(NUM_LEDS-1):
+    frame.append((0, 0, 0))
+write_frame("FRAME023.BIN", frame)
+
+print("Listo: 23 frames generados.")

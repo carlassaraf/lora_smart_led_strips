@@ -31,7 +31,7 @@ FRAME_SIZE = 300
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--count", type=int, default=22, help="number of FRAME*.BIN files (default 22)")
+    parser.add_argument("--count", type=int, default=23, help="number of FRAME*.BIN files (default 23)")
     parser.add_argument("--output", default="frames_blob.bin", help="output blob filename")
     args = parser.parse_args()
 
