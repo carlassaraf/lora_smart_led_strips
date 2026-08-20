@@ -28,12 +28,13 @@ typedef struct {
   uint32_t blink_ms;              /**< 0 = disabled. */
   uint32_t rotate_ms;             /**< 0 = disabled. */
   bool     rotate_reversed;       /**< true if rotation direction has been flipped via "INV". */
-  bool     loop_enabled;          /**< true = background random-frame loop active, false = paused by a manual command (including ping-pong/strip-color-rotate mode). */
+  bool     loop_enabled;          /**< true = background random-frame loop active, false = paused by a manual command (including ping-pong/strip-color-rotate/fill mode). */
   bool     pingpong_enabled;      /**< true = ping-pong mode active ("PPG1"). */
-  uint32_t pingpong_ball_color;   /**< Packed 0xRRGGBB, set by "PPC". Meaningful regardless of pingpong_enabled -- retained across mode switches. */
+  uint32_t pingpong_ball_color;   /**< Packed 0xRRGGBB, set by "PPC". Meaningful regardless of pingpong_enabled -- retained across mode switches. Also the lit-pixel color for fill mode. */
   uint32_t pingpong_bg_color;     /**< Packed 0xRRGGBB, set by "PPK". Meaningful regardless of pingpong_enabled -- retained across mode switches. */
   bool     stripcolor_enabled;    /**< true = strip-color-rotate mode active ("SCR1"). */
   uint32_t stripcolor[RGB_STRIP_COUNT]; /**< Packed 0xRRGGBB per strip, set by "SCL". Meaningful regardless of stripcolor_enabled -- retained across mode switches. */
+  bool     fill_enabled;          /**< true = fill mode active ("FIL1"). */
 } frame_mngr_status_t;
 
 /** @brief Initialize the frame manager, frame storage, and LED strips. */

@@ -65,6 +65,7 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "OUT") == 0) return "set LED output state";
   if (strcmp(cmd, "SCR") == 0) return "enable/disable strip-color-rotate mode";
   if (strcmp(cmd, "SCL") == 0) return "set strip colors";
+  if (strcmp(cmd, "FIL") == 0) return "enable/disable fill mode";
   return "unknown command";
 }
 

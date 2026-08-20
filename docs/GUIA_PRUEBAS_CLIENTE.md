@@ -40,24 +40,25 @@ Al ser un broker público sin autenticación, cualquiera que conozca el nombre d
 | `BRI` | Ajusta el brillo | Número entero entre 0 y 100 (%) | MQTT y SMS |
 | `BLK` | Activa/ajusta el parpadeo del frame actual | Número entero en milisegundos (0 = sin parpadeo) | MQTT y SMS |
 | `ROT` | Activa/ajusta la velocidad de rotación (efecto marquesina) | Número entero en milisegundos (0 = sin rotación) | MQTT y SMS |
-| `INV` | Invierte el sentido de la rotación actual | No lleva valor | MQTT y SMS |
+| `INV` | Invierte el sentido de la rotación actual (y, en modo `FIL`, desde qué extremo se rellena) | No lleva valor | MQTT y SMS |
 | `AUT` | Reanuda el modo automático (el dispositivo va cambiando de frame solo), continuando con el brillo/parpadeo/rotación que estaban configurados | No lleva valor | MQTT y SMS |
-| `CLR` | Restaura el escenario (frame/brillo/parpadeo/rotación/ping-pong) que estaba activo antes del último `FRM` o `PPG` | No lleva valor | MQTT y SMS |
+| `CLR` | Restaura el escenario (frame/brillo/parpadeo/rotación/ping-pong/relleno) que estaba activo antes del último `FRM`, `PPG` o `FIL` | No lleva valor | MQTT y SMS |
 | `STA` | Pide un reporte de estado (frame actual, brillo, conexión, señal, etc.) | No lleva valor | MQTT y SMS |
 | `NET` | Activa/desactiva la conexión a internet (MQTT) del dispositivo | `0` = desactivar, `1` = activar | Ver nota abajo |
 | `PPG` | Activa/desactiva el modo "ping-pong" (unos pixeles rebotando de un extremo al otro) | `0` = desactivar, `1` = activar | MQTT y SMS |
-| `PPC` | Color de la pelotita en modo ping-pong | Color en hexadecimal, `000000` a `FFFFFF` (ej. `FF0000` = rojo) | MQTT y SMS |
+| `PPC` | Color de la pelotita en modo ping-pong (también es el color de los píxeles en modo `FIL`) | Color en hexadecimal, `000000` a `FFFFFF` (ej. `FF0000` = rojo) | MQTT y SMS |
 | `PPK` | Color de fondo en modo ping-pong | Color en hexadecimal, mismo formato que `PPC` (ej. `0000FF` = azul) | MQTT y SMS |
 | `SCR` | Activa/desactiva el modo "colores rotativos" (cada una de las 3 salidas muestra un color sólido distinto, y van rotando entre salidas) | `0` = desactivar, `1` = activar | MQTT y SMS |
 | `SCL` | Los tres colores del modo "colores rotativos" | Tres colores en hexadecimal, uno tras otro sin separadores (18 caracteres en total), ej. `FF000000FF000000FF` = rojo, verde, azul | MQTT y SMS |
+| `FIL` | Activa/desactiva el modo "relleno" (los píxeles se van encendiendo de a uno hasta llenar la tira, y después vuelve a empezar) | `0` = desactivar, `1` = activar | MQTT y SMS |
 
 Cualquier comando con un valor fuera de rango, mal escrito, o que no exista, es rechazado (no produce ningún cambio).
 
 ### Sobre el comando `CLR`
 
-Solo `FRM` y `PPG` "guardan" un escenario anterior para poder restaurarlo — ajustes como `BRI`/`BLK`/`ROT`/`INV`/`AUT` no cuentan como cambio de escenario. `CLR` restaura el último escenario guardado y lo descarta: enviarlo dos veces seguidas la segunda vez no hace nada (se rechaza, no hay nada guardado) hasta que un nuevo `FRM` o `PPG` guarde otro. No se conserva si el dispositivo se reinicia o se corta la energía.
+Solo `FRM`, `PPG` y `FIL` "guardan" un escenario anterior para poder restaurarlo — ajustes como `BRI`/`BLK`/`ROT`/`INV`/`AUT` no cuentan como cambio de escenario. `CLR` restaura el último escenario guardado y lo descarta: enviarlo dos veces seguidas la segunda vez no hace nada (se rechaza, no hay nada guardado) hasta que un nuevo `FRM`, `PPG` o `FIL` guarde otro. No se conserva si el dispositivo se reinicia o se corta la energía.
 
-Al enviar cualquiera de los comandos `FRM`, `BRI`, `BLK`, `ROT`, `INV` o `PPG1`, el modo automático se pausa hasta que se envíe `AUT` (o el dispositivo se reinicie).
+Al enviar cualquiera de los comandos `FRM`, `BRI`, `BLK`, `ROT`, `INV`, `PPG1` o `FIL1`, el modo automático se pausa hasta que se envíe `AUT` (o el dispositivo se reinicie).
 
 ### Sobre el modo `PPG` (ping-pong)
 
@@ -66,6 +67,10 @@ La velocidad la controla `ROT` (mismo comando que la rotación de frames), y el 
 ### Sobre el modo `SCR` (colores rotativos)
 
 Cada una de las 3 salidas (tiras) muestra un color sólido fijo — los tres colores se cargan con `SCL` antes o después de activar el modo. Cada cierto tiempo, los colores rotan de una salida a la siguiente. La velocidad de rotación la controla `ROT` (mismo comando que la rotación de frames), y el brillo/parpadeo los controlan `BRI`/`BLK`, igual que con cualquier frame o el modo ping-pong. `SCR0` no reanuda el modo automático por sí solo (usar `AUT` para eso).
+
+### Sobre el modo `FIL` (relleno)
+
+Los píxeles se van encendiendo de a uno, con el color configurado por `PPC` (el mismo comando que el color de la pelotita en ping-pong), hasta que toda la tira queda encendida — ahí se mantiene un instante y vuelve a apagarse toda para empezar de nuevo. La velocidad la controla `ROT` (mismo comando que en los demás modos), el brillo/parpadeo los controlan `BRI`/`BLK`, y `INV` invierte desde qué extremo de la tira se empieza a rellenar (aplica de inmediato, aunque esté a mitad de un ciclo). `FIL0` no reanuda el modo automático por sí solo (usar `AUT` para eso). Activar `PPG1` o `SCR1` mientras `FIL` está activo lo desactiva automáticamente (y viceversa) — los tres modos son mutuamente excluyentes.
 
 ### Sobre el comando `NET`
 
@@ -108,4 +113,6 @@ Esto permite monitorear el estado de conectividad sin necesidad de estar revisan
 12. **Aviso de encendido**: reiniciar el dispositivo (o darle energía) y verificar que llegue el SMS "Device booted up".
 13. **Bloqueo/desbloqueo remoto**: con el dispositivo conectado, enviar `NET0` por MQTT y verificar que se corte la conexión (dejará de responder por MQTT). Luego enviar `NET1` por SMS y verificar que se reconecte en pocos segundos.
 14. **Modo ping-pong**: enviar `PPG1` y verificar que unos pixeles empiecen a rebotar de un extremo al otro de la tira. Probar `ROT100` (más rápido) y `ROT1000` (más lento). Probar `PPCFF0000` (pelotita roja) y `PPK0000FF` (fondo azul). Enviar `PPG0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo ping-pong se desactive y retome el modo automático.
-15. **Restaurar escenario anterior**: con el modo automático corriendo, enviar `FRM5` (o `PPG1`) y luego `BRI30`/`ROT200` para modificarlo. Enviar `CLR` y verificar que vuelva exactamente al estado de antes del `FRM5`/`PPG1` (no al estado justo antes del `BRI30`/`ROT200`). Enviar `CLR` de nuevo y verificar que se rechace (no hay nada guardado).
+15. **Restaurar escenario anterior**: con el modo automático corriendo, enviar `FRM5` (o `PPG1`/`FIL1`) y luego `BRI30`/`ROT200` para modificarlo. Enviar `CLR` y verificar que vuelva exactamente al estado de antes del `FRM5`/`PPG1`/`FIL1` (no al estado justo antes del `BRI30`/`ROT200`). Enviar `CLR` de nuevo y verificar que se rechace (no hay nada guardado).
+16. **Modo relleno**: enviar `FIL1` y verificar que los píxeles se enciendan de a uno hasta llenar toda la tira, y que luego vuelva a apagarse todo y arranque de nuevo. Probar `ROT100` (más rápido) y `ROT1000` (más lento) -- sin enviar `ROT`, el ritmo por defecto es 200ms. Probar `PPCFF0000` (píxeles rojos). Enviar `INV` a mitad de un ciclo y verificar que el relleno salte a rellenarse desde el otro extremo. Enviar `FIL0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo relleno se desactive y retome el modo automático.
+17. **Modos mutuamente excluyentes**: con `PPG1` activo, enviar `FIL1` y verificar que el ping-pong se detenga y arranque el relleno (no ambos a la vez). Repetir en el otro sentido (`FIL1` y luego `PPG1`), y también con `SCR1`.

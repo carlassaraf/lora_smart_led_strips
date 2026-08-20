@@ -158,7 +158,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
   as MQTT's, case-insensitive, exact match after trimming) gets the full
   compact status
   report (`build_status_report()` — frame/brightness/blink/rotation/mode
-  (`LOOP`/`PPG`/`SCR`/`MANUAL` -- see `mode_label()`), link status, signal,
+  (`LOOP`/`PPG`/`SCR`/`FIL`/`MANUAL` -- see `mode_label()`), link status, signal,
   12V-rail power sense, LED indicator state, data-connection (`NET`) state,
   frame counts; kept under 160 chars, a single SMS segment, which is
   deliberately why it does *not* include the ping-pong/strip-color-rotate
@@ -539,18 +539,67 @@ reveals whatever was already there.
 
 A single-level "undo" for scene changes, layered on top of the state
 described above. `save_scenario_snapshot()` captures `s_current_frame` plus
-the loop/rotation-direction/ping-pong state into `s_prev_scenario`
-immediately before a validated `FRM` or `PPG` is applied (`handle_frame_cmd()`
-/`handle_pingpong_enable_cmd()`) — those are the only two commands that
-change *which* scenario is showing; `BRI`/`BLK`/`ROT`/`INV`/`AUT` tweak the
-current one in place and don't touch the snapshot.
+the loop/rotation-direction/ping-pong/fill state into `s_prev_scenario`
+immediately before a validated `FRM`, `PPG`, or `FIL` (§4.1.3) is applied
+(`handle_frame_cmd()`/`handle_pingpong_enable_cmd()`/
+`handle_fill_enable_cmd()`) — those are the only three commands that change
+*which* scenario is showing; `BRI`/`BLK`/`ROT`/`INV`/`AUT` tweak the current
+one in place and don't touch the snapshot.
 
 `CLR` (`handle_clear_cmd()`) copies that snapshot back over the live state
 and clears `s_prev_scenario_saved`. That flag is what makes this one level
 deep rather than a stack: a second `CLR` in a row finds nothing saved and is
 rejected (reported the same way an invalid payload is) — only another
-`FRM`/`PPG` arms it again. Not persisted — `s_prev_scenario` is a plain
-static, lost like everything else in this file on reboot/power loss.
+`FRM`/`PPG`/`FIL` arms it again (§4.1.3). Not persisted — `s_prev_scenario`
+is a plain static, lost like everything else in this file on reboot/power
+loss.
+
+#### 4.1.3 Fill mode
+
+Pixels light up one by one, `FIL1`-enabled / `FIL0`-disabled
+(`s_fill_enabled`), until the whole strip is lit — held for one interval,
+then it snaps back to all-off and starts over. Same **render-time
+substitution** pattern as ping-pong/strip-color-rotate — never touches
+`s_current_frame.frame_data`, so `FIL0` just reveals whatever was already
+there, same as `PPG0`.
+
+Reuses more of the existing command surface than ping-pong does, rather than
+adding new settings:
+
+- **`ROT`** is the step interval (falling back to `FILL_DEFAULT_STEP_MS`,
+  200ms, if currently 0), same fallback-if-zero pattern as ping-pong/
+  strip-color-rotate.
+- **`BRI`/`BLK`** apply exactly as they do to a stored frame or either other
+  mode — no change needed to support this, they already gate/scale
+  uniformly in `render_tick()`'s compose step regardless of which mode is
+  active.
+- **`PPC`** sets the lit-pixel color — deliberately the *same* setting as
+  ping-pong's ball color (`s_pingpong_ball_color`), not a separate `FLC`;
+  there's no reason for the two to disagree; and `s_fill_pos` (a lit-pixel
+  *count*, not a position) is fine sharing that variable safely with
+  ping-pong's own position/direction state since the two modes are mutually
+  exclusive.
+- **`INV`** (`s_rotate_dir`) picks which end fills from — `+1` (the
+  default) from pixel 0 upward, `-1` from the far end backward. Ping-pong
+  and strip-color-rotate both ignore `INV` (their own direction/order is
+  independent), fill mode is the second consumer of it besides the marquee
+  rotation (§4.3). Flipping it mid-fill takes effect immediately, same
+  "from the current state onward, not seamlessly" behavior `INV` already
+  has for the marquee — the lit *count* doesn't change, only which end it's
+  counted from, so the lit segment visibly jumps to the other end rather
+  than continuing smoothly.
+
+**Mutually exclusive with ping-pong, strip-color-rotate, and the loop.**
+Enabling any one of the three (`PPG1`/`SCR1`/`FIL1`) now explicitly clears
+the other two's enabled flags, in addition to pausing the loop — without
+that, enabling a second one without disabling the first left both flags
+set, and since `render_tick()`'s timer-advance and compose steps don't
+check them in the same order, the composed output and the mode actually
+being *ticked* forward could silently diverge (e.g. strip-color-rotate
+shown on screen while ping-pong's own position kept advancing invisibly
+underneath). `FIL0` does *not* auto-resume the loop, same as `PPG0`/`SCR0`
+— `AUT` is the only thing that both resumes the loop and clears whichever
+of the three was active.
 
 ### 4.2 Command table
 
@@ -560,14 +609,15 @@ static, lost like everything else in this file on reboot/power loss.
 | `BRI` | Set brightness | integer, 0..100 |
 | `BLK` | Set blink interval (0 = off) | integer, 0..3,600,000 ms |
 | `ROT` | Set rotation/marquee speed (0 = off) | integer, 0..3,600,000 ms |
-| `INV` | Flip rotation direction, from the current offset onward | none |
-| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong mode | none |
-| `CLR` | Restore the scenario running before the last `FRM`/`PPG` (§4.1.2) | none |
+| `INV` | Flip rotation direction, from the current state onward; also which end fill mode fills from (§4.1.3) | none |
+| `AUT` | Resume the loop from the current state (§4.1); also exits ping-pong/strip-color-rotate/fill mode | none |
+| `CLR` | Restore the scenario running before the last `FRM`/`PPG`/`FIL` (§4.1.2) | none |
 | `PPG` | Enable/disable ping-pong mode (§4.1.1) | `0` or `1` |
-| `PPC` | Set ping-pong ball color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
+| `PPC` | Set ping-pong ball color; also the lit-pixel color for fill mode (§4.1.3) | hex, `000000`..`FFFFFF` (`RRGGBB`) |
 | `PPK` | Set ping-pong background color | hex, `000000`..`FFFFFF` (`RRGGBB`) |
 | `SCR` | Enable/disable strip-color-rotate mode (§4.1.2) | `0` or `1` |
 | `SCL` | Set the three strip colors | hex, 3x `RRGGBB` back-to-back (18 digits) |
+| `FIL` | Enable/disable fill mode (§4.1.3) | `0` or `1` |
 | `CON` | Internal only — lower the disconnected overlay | none |
 | `DIS` | Internal only — raise the disconnected overlay | none |
 
@@ -656,6 +706,7 @@ current stays within a voltage the ADC pin can safely see.
 | `PPK` | hex `000000`..`FFFFFF` | ✓ | ✓ | `frame_mngr` (§4.1.1) |
 | `SCR` | `0`/`1` | ✓ | ✓ | `frame_mngr` (§4.1.2) |
 | `SCL` | hex, 3x `RRGGBB` (18 digits) | ✓ | ✓ | `frame_mngr` (§4.1.2) |
+| `FIL` | `0`/`1` | ✓ | ✓ | `frame_mngr` (§4.1.3) |
 | `STA` | none | ✓ | ✓ (exact word) | `cellular` (status report) |
 | `NET` | `0`/`1` | ✓ (real-time for `0`) | ✓ (real-time for `1`) | `cellular` (§3.8) |
 | `OUT` | `0`/`1` | ✓ | ✓ | `led_indicator` (§3.9) |

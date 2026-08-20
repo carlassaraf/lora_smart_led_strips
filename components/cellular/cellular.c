@@ -345,14 +345,16 @@ static void reset_modem(void) {
 
 /**
  * @brief Compact mode name for the STA report -- distinguishes the
- *        background loop, ping-pong, and strip-color-rotate mode, all
- *        three of which otherwise looked identical as "MANUAL" before
- *        frame_mngr_status_t exposed pingpong_enabled/stripcolor_enabled.
+ *        background loop, ping-pong, strip-color-rotate, and fill mode, all
+ *        four of which otherwise looked identical as "MANUAL" before
+ *        frame_mngr_status_t exposed pingpong_enabled/stripcolor_enabled/
+ *        fill_enabled.
  */
 static const char *mode_label(const frame_mngr_status_t *fm) {
     if (fm->loop_enabled) return "LOOP";
     if (fm->pingpong_enabled) return "PPG";
     if (fm->stripcolor_enabled) return "SCR";
+    if (fm->fill_enabled) return "FIL";
     return "MANUAL";
 }
 
@@ -361,6 +363,7 @@ static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
     if (fm->loop_enabled) return "automatic loop";
     if (fm->pingpong_enabled) return "ping-pong mode";
     if (fm->stripcolor_enabled) return "strip-color-rotate mode";
+    if (fm->fill_enabled) return "fill mode";
     return "manual (paused)";
 }
 

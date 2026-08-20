@@ -43,6 +43,12 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
 #define PINGPONG_DEFAULT_STEP_MS 100U /**< Fallback step interval if ROT is currently 0 when "PPG1" is issued -- a 0 interval would just freeze the ball. */
 /** @} */
 
+/** @name Fill mode defaults
+ * @{
+ */
+#define FILL_DEFAULT_STEP_MS 200U /**< Fallback step interval if ROT is currently 0 when "FIL1" is issued -- a 0 interval would light the whole strip in one tick. */
+/** @} */
+
 /** @name Strip-color-rotate mode defaults
  * @{
  */
@@ -93,8 +99,23 @@ static bool          s_pingpong_enabled    = false;
 static uint16_t      s_pingpong_pos        = 0; /**< Leftmost lit pixel, 0..RGB_STRIP_LED_COUNT-PINGPONG_BALL_SIZE. */
 static int8_t        s_pingpong_dir        = 1; /**< +1 or -1; bounces (doesn't wrap) at either end. */
 static int64_t       s_pingpong_tick_us    = 0;
-static uint32_t      s_pingpong_ball_color = 0xFFFFFFU; /**< Packed 0xRRGGBB, default white. Set by "PPC". */
+static uint32_t      s_pingpong_ball_color = 0xFFFFFFU; /**< Packed 0xRRGGBB, default white. Set by "PPC" -- also the lit-pixel color for fill mode, see below. */
 static uint32_t      s_pingpong_bg_color   = 0x000000U; /**< Packed 0xRRGGBB, default black/off. Set by "PPK". */
+
+/** Fill mode: pixels light up one by one (from either end, see s_rotate_dir/
+ *  "INV") until the whole strip is lit, then it resets to all-off and starts
+ *  over. A render-time substitution like ping-pong/strip-color-rotate --
+ *  never touches s_current_frame.frame_data. Deliberately reuses existing
+ *  settings instead of inventing fill-specific ones: "ROT" is the step
+ *  interval (falling back to FILL_DEFAULT_STEP_MS if currently 0), "BRI"/
+ *  "BLK" apply exactly as they do to a stored frame, "PPC"
+ *  (s_pingpong_ball_color) is the lit-pixel color, and "INV" (s_rotate_dir)
+ *  picks which end fills first. Mutually exclusive with ping-pong/
+ *  strip-color-rotate/the loop, same as any other manual command; cleared
+ *  by "AUT" (see handle_resume_cmd()). */
+static bool          s_fill_enabled      = false;
+static uint16_t      s_fill_pos          = 0; /**< Count of lit pixels, 0..RGB_STRIP_LED_COUNT. */
+static int64_t       s_fill_tick_us      = 0;
 
 /** Strip-color-rotate mode: each of the RGB_STRIP_COUNT physical strip
  *  outputs shows one full-strip solid color (from s_stripcolor[]), instead
@@ -127,6 +148,8 @@ typedef struct {
   int8_t   pingpong_dir;
   uint32_t pingpong_ball_color;
   uint32_t pingpong_bg_color;
+  bool     fill_enabled;
+  uint16_t fill_pos;
 } frame_scenario_t;
 
 /** One level of "undo" for scene changes (FRM/PPG), restored by "CLR".
@@ -161,6 +184,7 @@ static void handle_pingpong_ball_color_cmd(const char *payload);
 static void handle_pingpong_bg_color_cmd(const char *payload);
 static void handle_stripcolor_enable_cmd(const char *payload);
 static void handle_stripcolor_colors_cmd(const char *payload);
+static void handle_fill_enable_cmd(const char *payload);
 // Render/loop helpers
 static void report_strip_result(esp_err_t err);
 static void render_tick(void);
@@ -173,6 +197,7 @@ static void reset_rotation_phase(void);
 static void reset_indicator_phase(void);
 static void fill_solid(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b);
 static void fill_pingpong(uint8_t *buf, uint32_t brightness);
+static void fill_progressive(uint8_t *buf, uint32_t brightness);
 static bool parse_stripcolor_payload(const char *payload, uint32_t out[RGB_STRIP_COUNT]);
 static bool parse_int_payload_base(const char *payload, long min, long max, int base, int *out);
 static bool parse_int_payload(const char *payload, long min, long max, int *out);
@@ -202,6 +227,7 @@ static const struct {
   {"PPK", handle_pingpong_bg_color_cmd},
   {"SCR", handle_stripcolor_enable_cmd},
   {"SCL", handle_stripcolor_colors_cmd},
+  {"FIL", handle_fill_enable_cmd},
 };
 
 void frame_mngr_init(void) {
@@ -279,6 +305,7 @@ static bool cmd_payload_is_valid(const char *cmd, const char *payload) {
   if (strcmp(cmd, "PPK") == 0) return parse_int_payload_base(payload, 0, RGB_COLOR_MAX, 16, &val);
   if (strcmp(cmd, "SCR") == 0) return parse_int_payload(payload, 0, 1, &val);
   if (strcmp(cmd, "SCL") == 0) { uint32_t tmp[RGB_STRIP_COUNT]; return parse_stripcolor_payload(payload, tmp); }
+  if (strcmp(cmd, "FIL") == 0) return parse_int_payload(payload, 0, 1, &val);
   return false; /* unknown command */
 }
 
@@ -317,6 +344,7 @@ void frame_mngr_get_status(frame_mngr_status_t *out) {
   out->pingpong_bg_color   = s_pingpong_bg_color;
   out->stripcolor_enabled  = s_stripcolor_enabled;
   memcpy(out->stripcolor, s_stripcolor, sizeof(out->stripcolor));
+  out->fill_enabled        = s_fill_enabled;
 }
 
 static void frame_mngr_task(void *arg) {
@@ -395,7 +423,7 @@ static void handle_rotate_cmd(const char *payload) {
   }
 }
 
-/** @brief Reverses the rotation (marquee) direction; takes effect from the current offset onward. */
+/** @brief Reverses s_rotate_dir; takes effect from the current state onward, not seamlessly. Drives the marquee rotation direction, and (in fill mode) which end fills from -- ping-pong/strip-color-rotate ignore it, their own direction/order is independent. */
 static void handle_invert_cmd(const char *payload) {
   (void)payload;
   s_rotate_dir = (int8_t)(-s_rotate_dir);
@@ -407,9 +435,9 @@ static void handle_invert_cmd(const char *payload) {
  *        rotation a preceding manual command left in place, rather than
  *        jumping to a new random frame with the loop's own defaults (that's
  *        what enter_loop_mode() is for -- used instead on a reconnect, see
- *        resume_from_disconnect()). Also exits ping-pong and strip-color-
- *        rotate mode, if either is active -- "AUT" means "resume normal
- *        automatic operation," which supersedes them the same way it
+ *        resume_from_disconnect()). Also exits ping-pong, strip-color-
+ *        rotate, and fill mode, if any is active -- "AUT" means "resume
+ *        normal automatic operation," which supersedes them the same way it
  *        supersedes a paused FRM/BRI/etc frame.
  * @note Delays the next random-frame switch a full LOOP_SWITCH_MS out from
  *       now, so the current frame stays visible for one full interval
@@ -419,20 +447,22 @@ static void handle_resume_cmd(const char *payload) {
   (void)payload;
   s_pingpong_enabled = false;
   s_stripcolor_enabled = false;
+  s_fill_enabled = false;
   s_frame_switch_us = now_us();
   s_loop_enabled = true;
 }
 
 /**
  * @brief Restores whatever scenario (frame + brightness/blink/rotation/loop/
- *        ping-pong state) was running immediately before the *last*
- *        scene-changing command -- "FRM" or "PPG" (see save_scenario_snapshot(),
- *        called from handle_frame_cmd()/handle_pingpong_enable_cmd()).
+ *        ping-pong/fill state) was running immediately before the *last*
+ *        scene-changing command -- "FRM", "PPG", or "FIL" (see
+ *        save_scenario_snapshot(), called from handle_frame_cmd()/
+ *        handle_pingpong_enable_cmd()/handle_fill_enable_cmd()).
  *        Ordinary tweaks in between (BRI/BLK/ROT/INV/AUT) don't overwrite the
  *        saved snapshot, so "CLR" always reaches back to the scenario that
- *        was active before that FRM/PPG, not e.g. "state before the last BRI".
+ *        was active before that FRM/PPG/FIL, not e.g. "state before the last BRI".
  * @note One level only: restoring consumes the snapshot, so a second "CLR"
- *       in a row is rejected (nothing to restore) until another FRM/PPG
+ *       in a row is rejected (nothing to restore) until another FRM/PPG/FIL
  *       saves a fresh one. In-RAM only -- lost on reboot/power loss.
  */
 static void handle_clear_cmd(const char *payload) {
@@ -449,9 +479,12 @@ static void handle_clear_cmd(const char *payload) {
   s_pingpong_dir          = s_prev_scenario.pingpong_dir;
   s_pingpong_ball_color   = s_prev_scenario.pingpong_ball_color;
   s_pingpong_bg_color     = s_prev_scenario.pingpong_bg_color;
+  s_fill_enabled          = s_prev_scenario.fill_enabled;
+  s_fill_pos              = s_prev_scenario.fill_pos;
   s_prev_scenario_saved   = false;
   reset_render_phase();
   s_pingpong_tick_us = now_us();
+  s_fill_tick_us = now_us();
 }
 
 /**
@@ -500,7 +533,9 @@ static void handle_link_down_cmd(const char *payload) {
  * @brief Enables/disables ping-pong mode ("a few pixels bouncing back and
  *        forth"). Pauses the loop like any other manual command; disabling
  *        it does *not* auto-resume the loop (matches how turning off a
- *        static frame doesn't either) -- use "AUT" for that.
+ *        static frame doesn't either) -- use "AUT" for that. Enabling it
+ *        also turns off strip-color-rotate/fill mode if either was active --
+ *        these render-time substitutions are mutually exclusive.
  * @note Speed/brightness/blink are deliberately not separate ping-pong
  *       settings -- "ROT"/"BRI"/"BLK" apply to it directly, same as they do
  *       to a stored frame (see fill_pingpong()/render_tick()).
@@ -514,6 +549,8 @@ static void handle_pingpong_enable_cmd(const char *payload) {
   save_scenario_snapshot();
   s_pingpong_enabled = (val != 0);
   if (s_pingpong_enabled) {
+    s_stripcolor_enabled = false;
+    s_fill_enabled = false;
     s_pingpong_pos = 0;
     s_pingpong_dir = 1;
     s_pingpong_tick_us = now_us();
@@ -568,7 +605,9 @@ static bool parse_stripcolor_payload(const char *payload, uint32_t out[RGB_STRIP
  * @brief Enables/disables strip-color-rotate mode ("SCR1"/"SCR0"). Pauses
  *        the loop like any other manual command; disabling does *not*
  *        auto-resume it (matches how turning off ping-pong doesn't either)
- *        -- use "AUT" for that.
+ *        -- use "AUT" for that. Enabling it also turns off ping-pong/fill
+ *        mode if either was active -- these render-time substitutions are
+ *        mutually exclusive.
  */
 static void handle_stripcolor_enable_cmd(const char *payload) {
   int val;
@@ -578,6 +617,8 @@ static void handle_stripcolor_enable_cmd(const char *payload) {
   }
   s_stripcolor_enabled = (val != 0);
   if (s_stripcolor_enabled) {
+    s_pingpong_enabled = false;
+    s_fill_enabled = false;
     s_stripcolor_offset = 0;
     s_stripcolor_tick_us = now_us();
     s_loop_enabled = false;
@@ -596,6 +637,36 @@ static void handle_stripcolor_colors_cmd(const char *payload) {
 }
 
 /**
+ * @brief Enables/disables fill mode ("FIL1"/"FIL0") -- pixels light up one
+ *        by one until the whole strip is lit, then reset to all-off and
+ *        start over. Pauses the loop like any other manual command;
+ *        disabling does *not* auto-resume it -- use "AUT" for that. Enabling
+ *        it also turns off ping-pong/strip-color-rotate mode if either was
+ *        active -- these render-time substitutions are mutually exclusive.
+ * @note No fill-specific settings beyond the enable flag: "ROT" is the step
+ *       interval (falling back to FILL_DEFAULT_STEP_MS if currently 0),
+ *       "BRI"/"BLK" apply exactly as they do to a stored frame, "PPC" is the
+ *       lit-pixel color (shared with ping-pong), and "INV" (s_rotate_dir)
+ *       picks which end fills first (see fill_progressive()/render_tick()).
+ */
+static void handle_fill_enable_cmd(const char *payload) {
+  int val;
+  if (!parse_int_payload(payload, 0, 1, &val)) {
+    report_error("Rejected FIL payload '%s' (must be 0 or 1)", payload ? payload : "(null)");
+    return;
+  }
+  save_scenario_snapshot();
+  s_fill_enabled = (val != 0);
+  if (s_fill_enabled) {
+    s_pingpong_enabled = false;
+    s_stripcolor_enabled = false;
+    s_fill_pos = 0;
+    s_fill_tick_us = now_us();
+    s_loop_enabled = false;
+  }
+}
+
+/**
  * @brief Common "recovering from a visible disconnect" action: forces a
  *        fresh loop start from CONNECT_FIRST_FRAME (overriding any pause)
  *        and clears the indicator. Used both when CON arrives after the
@@ -605,6 +676,7 @@ static void handle_stripcolor_colors_cmd(const char *payload) {
 static void resume_from_disconnect(void) {
   s_pingpong_enabled = false;
   s_stripcolor_enabled = false;
+  s_fill_enabled = false;
   enter_loop_mode_with_frame(CONNECT_FIRST_FRAME);
   s_link_lost_indicator = false;
 }
@@ -683,6 +755,36 @@ static void fill_pingpong(uint8_t *buf, uint32_t brightness) {
 }
 
 /**
+ * @brief Renders fill mode: s_fill_pos pixels lit with s_pingpong_ball_color
+ *        (shared with ping-pong -- set by "PPC"), the rest off, both scaled
+ *        by brightness (0-100) and written in the same B/R/G wire order
+ *        fill_solid()/fill_pingpong() use.
+ * @note Which end fills first follows s_rotate_dir ("INV"): +1 (the
+ *       default) fills from pixel 0 upward, -1 from the far end backward.
+ *       Flipping it mid-fill takes effect immediately -- the lit *count*
+ *       (s_fill_pos) doesn't change, but which end it's counted from does,
+ *       same "takes effect from the current state onward, not seamlessly"
+ *       behavior INV already has for the marquee rotation.
+ */
+static void fill_progressive(uint8_t *buf, uint32_t brightness) {
+  uint8_t r = (uint8_t)(s_pingpong_ball_color >> 16);
+  uint8_t g = (uint8_t)(s_pingpong_ball_color >> 8);
+  uint8_t b = (uint8_t)(s_pingpong_ball_color);
+  uint8_t lit_r = (uint8_t)((r * brightness) / 100);
+  uint8_t lit_g = (uint8_t)((g * brightness) / 100);
+  uint8_t lit_b = (uint8_t)((b * brightness) / 100);
+
+  memset(buf, 0, RGB_STRIP_BYTES_PER_STRIP);
+  size_t start = (s_rotate_dir >= 0) ? 0 : (RGB_STRIP_LED_COUNT - s_fill_pos);
+  for (size_t i = 0; i < s_fill_pos; ++i) {
+    size_t idx = start + i;
+    buf[idx * 3 + 0] = lit_b;
+    buf[idx * 3 + 1] = lit_r;
+    buf[idx * 3 + 2] = lit_g;
+  }
+}
+
+/**
  * @brief Strictly parses a command payload as an integer in [min, max], in
  *        the given base (10 for ordinary numeric payloads, 16 for hex color
  *        payloads -- see PPC/PPK).
@@ -754,6 +856,8 @@ static void save_scenario_snapshot(void) {
   s_prev_scenario.pingpong_dir        = s_pingpong_dir;
   s_prev_scenario.pingpong_ball_color = s_pingpong_ball_color;
   s_prev_scenario.pingpong_bg_color   = s_pingpong_bg_color;
+  s_prev_scenario.fill_enabled        = s_fill_enabled;
+  s_prev_scenario.fill_pos            = s_fill_pos;
   s_prev_scenario_saved               = true;
 }
 
@@ -850,6 +954,18 @@ static void render_tick(void) {
       s_stripcolor_offset = (uint8_t)((s_stripcolor_offset + 1) % RGB_STRIP_COUNT);
       s_stripcolor_tick_us = t;
     }
+  } else if (s_fill_enabled) {
+    // Fill mode: light one more pixel every interval; once the whole strip
+    // is lit, hold it for one interval then snap back to all-off and start
+    // over. Reuses "ROT"'s own value as the interval, same fallback-if-zero
+    // pattern as ping-pong/strip-color-rotate above.
+    uint32_t interval_ms = s_current_frame.frame_rot_speed_ms > 0
+                                ? s_current_frame.frame_rot_speed_ms
+                                : FILL_DEFAULT_STEP_MS;
+    if ((t - s_fill_tick_us) >= (int64_t)interval_ms * 1000) {
+      s_fill_pos = (s_fill_pos >= RGB_STRIP_LED_COUNT) ? 0 : (uint16_t)(s_fill_pos + 1);
+      s_fill_tick_us = t;
+    }
   } else if (s_current_frame.frame_rot_speed_ms > 0 &&
              (t - s_rotate_tick_us) >= (int64_t)s_current_frame.frame_rot_speed_ms * 1000) {
     // Current frame's own rotation (marquee shift of the pixel buffer), in
@@ -898,6 +1014,9 @@ static void render_tick(void) {
   } else if (s_pingpong_enabled) {
     uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
     fill_pingpong(s_render_buf, brightness);
+  } else if (s_fill_enabled) {
+    uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
+    fill_progressive(s_render_buf, brightness);
   } else {
     uint32_t brightness = s_current_frame.frame_brightness > 100 ? 100 : s_current_frame.frame_brightness;
     for (size_t i = 0; i < RGB_STRIP_LED_COUNT; ++i) {
