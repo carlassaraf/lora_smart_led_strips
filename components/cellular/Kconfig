@@ -130,34 +130,6 @@ menu "Cellular Modem (A76XX)"
             or a boot-uptime marker (matching the serial log's own
             "(123456)" ms-since-boot format) if a sync hasn't completed yet.
 
-    config CELLULAR_BALANCE_CHECK_ENABLED
-        bool "Query SIM credit/data balance via SMS on boot"
-        default y
-        help
-            Sends CELLULAR_BALANCE_SMS_TEXT to CELLULAR_BALANCE_SMS_NUMBER
-            once per boot (same free COMMAND-mode window as "Device booted
-            up") and parses the carrier's automated reply for the credit
-            and remaining-data figures, so a SIM that's low on SMS-sending
-            credit gets noticed before it silently stops being able to send
-            any notifications at all. Reported in the STA SMS reply and the
-            MQTT status report -- not sent on its own or folded into the
-            boot notification, which always stays plain "Device booted up".
-            Carrier-specific -- see parse_balance_reply() in cellular.c for
-            the exact reply format this expects; a different carrier's
-            automated reply will need its own parser.
-
-    config CELLULAR_BALANCE_SMS_NUMBER
-        string "Short number to query for balance"
-        default "152"
-        depends on CELLULAR_BALANCE_CHECK_ENABLED
-        help
-            Personal (Argentina)'s balance-query shortcode.
-
-    config CELLULAR_BALANCE_SMS_TEXT
-        string "SMS body to send to query balance"
-        default "SALDO"
-        depends on CELLULAR_BALANCE_CHECK_ENABLED
-
     config CELLULAR_DISABLE_DATA_CONNECTION
         bool "Disable the PPP/MQTT data connection (SMS-only test mode)"
         default n

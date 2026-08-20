@@ -125,10 +125,9 @@ static bool                     s_deliberate_suspend = false;
  *  loss of anything and would otherwise send a confusing "Connection lost"
  *  notification before the device ever connected once. */
 static bool                     s_ever_connected = false;
-/** Sends the one-time "Device booted up" SMS (plain text, no balance
- *  figures) from the first free COMMAND-mode window in SV_CONNECT (see
- *  check_sms()) rather than at boot itself, since the modem isn't
- *  guaranteed responsive yet that early. */
+/** Sends the one-time "Device booted up" SMS (plain text) from the first
+ *  free COMMAND-mode window in SV_CONNECT (see check_sms()) rather than at
+ *  boot itself, since the modem isn't guaranteed responsive yet that early. */
 static bool                     s_boot_notified = false;
 /** Set when giving up after CELLULAR_MAX_RESET_CYCLES; consumed (SMS sent)
  *  from the next SV_CONNECT window rather than immediately -- right after a
@@ -152,24 +151,6 @@ static bool                     s_notify_disabled = false;
  *  file did) made message_prefix() incorrectly flip back to "no time
  *  sync" once an hour. */
 static bool                     s_time_synced = false;
-/** Sends the one-time SIM-balance query SMS (CELLULAR_BALANCE_SMS_TEXT to
- *  CELLULAR_BALANCE_SMS_NUMBER) from the same SV_CONNECT window as
- *  "Device booted up" -- same retry-until-success pattern as
- *  s_boot_notified. Set true once the *query* sends successfully, which is
- *  not the same as having a reply yet (see s_balance_known). */
-static bool                     s_balance_requested = false;
-/** True once handle_balance_reply() has successfully parsed a reply --
- *  s_balance_credito/s_balance_data_gb are only meaningful when this is
- *  true. Never reset once set (the last known balance is better than none
- *  until the next boot re-queries it). */
-static bool                     s_balance_known    = false;
-/** Captured verbatim as substrings from the carrier's reply (see
- *  handle_balance_reply()) rather than parsed into a number -- both fields
- *  use ',' as the decimal separator (Argentine format) and nothing here
- *  does math on them, so reproducing the carrier's own formatting exactly
- *  is simpler and less error-prone than round-tripping through a float. */
-static char                     s_balance_credito[16] = "";
-static char                     s_balance_data_gb[16] = "";
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
@@ -372,7 +353,7 @@ static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
  *        frame_mngr, a deliberate exception to this component otherwise
  *        being topic/content-agnostic -- a status report is inherently
  *        cross-cutting) and frame storage stats. Deliberately omits link/
- *        signal and balance figures -- those belong to build_status_report_verbose()'s
+ *        signal figures -- those belong to build_status_report_verbose()'s
  *        MQTT report instead; this one stays a pure frame/display snapshot.
  * @note Called from supervisor_task(), synchronously, from within check_sms().
  */
@@ -411,7 +392,7 @@ static const char *reg_state_description(int reg_state) {
  * @brief Full-sentence status report for the MQTT log topic (unlike
  *        build_status_report(), not constrained to fit in a 160-char SMS).
  */
-static void build_status_report_verbose(char *buf, size_t buf_size, const char *link_status) {
+static void build_status_report_verbose(char *buf, size_t buf_size) {
     frame_mngr_status_t fm;
     frame_mngr_get_status(&fm);
 
@@ -422,33 +403,15 @@ static void build_status_report_verbose(char *buf, size_t buf_size, const char *
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
 
-    /* " Balance: $" (11) + up to 15 + " credito, " (10) + up to 15 +
-     * "GB data." (8) + NUL (1) = 60 worst case -- sized with headroom so
-     * -Wformat-truncation can prove this snprintf never truncates. */
-    char balance_line[72] = "";
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-    if (s_balance_known) {
-        snprintf(balance_line, sizeof(balance_line), " Balance: $%s credito, %sGB data.",
-                 s_balance_credito, s_balance_data_gb);
-    }
-#endif
-
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
-             "Link: %s. Signal RSSI %d, registration: %s.\n"
-             "Power sense: %dmV, %dmA calculated. LED indicator: %s. Data connection: %s.%s\n"
-             "Ping-pong colors: ball #%06X, background #%06X. Strip colors: #%06X/#%06X/#%06X.\n"
+             "Power sense: %dmV, %dmA. LED indicator: %s.\n"
              "Frames stored: %u of %u.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
              mode_label_verbose(&fm),
-             link_status, rssi, reg_state_description(reg_state),
              pwr_mv, pwr_ma,
              led_indicator_get_state() ? "on" : "off",
-             cellular_data_enabled() ? "on" : "off",
-             balance_line,
-             (unsigned)fm.pingpong_ball_color, (unsigned)fm.pingpong_bg_color,
-             (unsigned)fm.stripcolor[0], (unsigned)fm.stripcolor[1], (unsigned)fm.stripcolor[2],
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
 
@@ -545,25 +508,6 @@ static esp_err_t send_sms_ts(const char *number, const char *text) {
     return err;
 }
 
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-/**
- * @brief Sends CELLULAR_BALANCE_SMS_TEXT to CELLULAR_BALANCE_SMS_NUMBER to
- *        trigger the carrier's automated balance reply (see
- *        parse_balance_reply()).
- * @note Deliberately bypasses send_sms_ts() -- the carrier's automated
- *       system matches the message body against a fixed set of keywords
- *       (e.g. "SALDO"), so this must go out verbatim, not prefixed with our
- *       own device ID/timestamp the way every other outbound SMS is.
- */
-static esp_err_t send_balance_request(void) {
-    esp_err_t err = esp_modem_send_sms(s_dce, CONFIG_CELLULAR_BALANCE_SMS_NUMBER, CONFIG_CELLULAR_BALANCE_SMS_TEXT);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Balance query send to %s failed: %s", CONFIG_CELLULAR_BALANCE_SMS_NUMBER, esp_err_to_name(err));
-    }
-    return err;
-}
-#endif
-
 /**
  * @brief Sends `text` to both configured notify numbers (best-effort -- an
  *        empty/failed one doesn't block the other). Assumes the modem is
@@ -591,95 +535,8 @@ static bool notify_numbers(const char *text) {
     return !any_configured || any_ok;
 }
 
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
 /**
- * @brief True if `sender` is CELLULAR_BALANCE_SMS_NUMBER (the carrier's
- *        balance-query shortcode, e.g. "152").
- * @note Deliberately an exact match, not number_matches()'s last-10-digits
- *       substring match -- shortcodes are typically 3-6 digits, shorter
- *       than the 10 number_matches() requires (it returns false outright
- *       below that length), and don't carry a country code/leading digit
- *       to be inconsistent about the way a real MSISDN does.
- */
-static bool is_balance_sender(const char *sender) {
-    return strcmp(sender, CONFIG_CELLULAR_BALANCE_SMS_NUMBER) == 0;
-}
-
-/**
- * @brief Extracts the credit and remaining-data figures from Personal
- *        (Argentina)'s automated SALDO reply, e.g.:
- *        "Tu credito es de 0 y vence 31/12. Ingresa a nuestra app Mi
- *        Personal Flow https://mipersonal.personal.com.ar/webview/... para
- *        conocer tus consumos. Tenes 24,07 Gb de datos y vencen el 21/07."
- * @note Captures both figures as raw substrings (not parsed into a number)
- *       -- they use ',' as the decimal separator (Argentine format) and
- *       nothing here does arithmetic on them, so reproducing the carrier's
- *       own formatting verbatim is simpler and less lossy than round-
- *       tripping through a float. Carrier-specific: a different carrier's
- *       reply wording will need different marker strings here.
- * @param credito  Out: e.g. "0" or "150,50". At least credito_size bytes.
- * @param data_gb  Out: e.g. "24,07". At least data_gb_size bytes.
- * @return true if both figures were found.
- */
-static bool parse_balance_reply(const char *body, char *credito, size_t credito_size,
-                                 char *data_gb, size_t data_gb_size) {
-    static const char CREDITO_MARKER[] = "credito es de ";
-    static const char DATA_MARKER[]    = "Tenes ";
-
-    const char *p = strstr(body, CREDITO_MARKER);
-    if (!p) return false;
-    p += sizeof(CREDITO_MARKER) - 1;
-    size_t i = 0;
-    while (p[i] && (isdigit((unsigned char)p[i]) || p[i] == ',' || p[i] == '.') && i < credito_size - 1) {
-        credito[i] = p[i];
-        i++;
-    }
-    credito[i] = '\0';
-    if (i == 0) return false;
-
-    p = strstr(body, DATA_MARKER);
-    if (!p) return false;
-    p += sizeof(DATA_MARKER) - 1;
-    i = 0;
-    while (p[i] && (isdigit((unsigned char)p[i]) || p[i] == ',' || p[i] == '.') && i < data_gb_size - 1) {
-        data_gb[i] = p[i];
-        i++;
-    }
-    data_gb[i] = '\0';
-    return i > 0;
-}
-
-/**
- * @brief Parses a SALDO reply and, if successful, latches the result into
- *        s_balance_credito/s_balance_data_gb (see their doc comments).
- * @note Called from handle_cmgl_response() for the reassembled reply from
- *       CELLULAR_BALANCE_SMS_NUMBER -- this is a reply to a query *we*
- *       sent, not an inbound command, so it's processed regardless of
- *       is_trusted_sender().
- * @note Doesn't itself notify anyone -- the boot notification never reports
- *       balance (see attempt_boot_notification()); this just latches the
- *       figures for build_status_report_verbose()'s MQTT status report (the
- *       on-demand STA SMS reply is a pure frame/display snapshot and never
- *       includes balance -- see build_status_report()).
- */
-static void handle_balance_reply(const char *body) {
-    char credito[16], data_gb[16];
-    if (!parse_balance_reply(body, credito, sizeof(credito), data_gb, sizeof(data_gb))) {
-        ESP_LOGW(TAG, "Balance reply didn't match the expected format: %s", body);
-        return;
-    }
-    strlcpy(s_balance_credito, credito, sizeof(s_balance_credito));
-    strlcpy(s_balance_data_gb, data_gb, sizeof(s_balance_data_gb));
-    s_balance_known = true;
-    ESP_LOGI(TAG, "Balance: $%s credito, %sGB data", s_balance_credito, s_balance_data_gb);
-}
-#endif // CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-
-/**
- * @brief Sends the one-time "Device booted up" notification (plain text,
- *        no balance figures -- see CELLULAR_BALANCE_CHECK_ENABLED for where
- *        the SIM balance is reported instead: build_status_report_verbose()'s
- *        MQTT status report).
+ * @brief Sends the one-time "Device booted up" notification (plain text).
  * @note The single place both of s_boot_notified's callers (SV_CONNECT's
  *       free window and notify_connected_if_pending()) go through, so they
  *       share one retry-until-success attempt instead of racing into two
@@ -758,7 +615,7 @@ static void handle_sms_command(const char *sender, const char *body) {
     send_sms_ts(sender, reply);
 }
 
-/** @brief Deletes SMS at `index` from storage. Shared by handle_one_sms() and handle_cmgl_response()'s balance-aggregation path. */
+/** @brief Deletes SMS at `index` from storage. Called by handle_one_sms(). */
 static void delete_sms(int index) {
     char del_cmd[24];
     snprintf(del_cmd, sizeof(del_cmd), "AT+CMGD=%d\r", index);
@@ -771,9 +628,6 @@ static void delete_sms(int index) {
  *        mailbox never fills up. CELLULAR_SMS_TRIGGER ("STA") gets the full
  *        status report; anything else is tried as a command via
  *        handle_sms_command().
- * @note Never called for a reply from CELLULAR_BALANCE_SMS_NUMBER --
- *       handle_cmgl_response() intercepts those before they get here (see
- *       its own doc comment for why).
  */
 static void handle_one_sms(int index, const char *sender, const char *body) {
     if (!is_trusted_sender(sender)) {
@@ -794,49 +648,21 @@ static void handle_one_sms(int index, const char *sender, const char *body) {
  *        and dispatches each to handle_one_sms().
  * @note Assumes a single-line message body per entry (true for our short
  *       "STA"/command grammar) -- a multi-line body would desync the parser.
- * @note CELLULAR_BALANCE_SMS_NUMBER is a special case: Personal's SALDO
- *       reply is long enough that the network splits it across multiple
- *       concatenated SMS (observed: 2 separate "REC UNREAD" entries, same
- *       sender and timestamp, each holding one half of the text -- AT+CMGL
- *       text mode doesn't surface the UDH concatenation metadata that would
- *       let this be detected more precisely, so "same shortcode, same
- *       batch" is the heuristic used instead). Every message from that
- *       sender in this batch has its body concatenated (in listing order,
- *       which matches part order) into balance_body and deleted immediately;
- *       parse_balance_reply() only runs once, on the reassembled whole,
- *       after the loop -- running it per-fragment (the original bug here)
- *       fails on both halves, since neither contains both markers alone.
  */
 static void handle_cmgl_response(char *resp) {
     char *saveptr = NULL;
     char *line = strtok_r(resp, "\r\n", &saveptr);
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-    char balance_body[400] = "";
-#endif
     while (line) {
         int index;
         char sender[32];
         if (strncmp(line, "+CMGL:", 6) == 0 && parse_cmgl_header(line, &index, sender, sizeof(sender))) {
             char *body = strtok_r(NULL, "\r\n", &saveptr);
             if (body) {
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-                if (is_balance_sender(sender)) {
-                    strlcat(balance_body, body, sizeof(balance_body));
-                    delete_sms(index);
-                } else
-#endif
-                {
-                    handle_one_sms(index, sender, body);
-                }
+                handle_one_sms(index, sender, body);
             }
         }
         line = strtok_r(NULL, "\r\n", &saveptr);
     }
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-    if (balance_body[0] != '\0') {
-        handle_balance_reply(balance_body);
-    }
-#endif
 }
 
 /**
@@ -1025,19 +851,6 @@ static void supervisor_task(void *arg) {
             if (s_notify_giving_up) {
                 s_notify_giving_up = !notify_numbers("Still offline after repeated reconnect/reset attempts, retrying");
             }
-
-#if CONFIG_CELLULAR_BALANCE_CHECK_ENABLED
-            /* Attempted independently of (and in parallel with) the boot
-             * notification above -- both face the same "is the modem/network
-             * ready yet" uncertainty and both already retry every pass until
-             * they succeed, so there's nothing to gain by serializing one
-             * behind the other. The reply just latches into s_balance_known
-             * for the MQTT status report to pick up -- see
-             * handle_balance_reply(). */
-            if (!s_balance_requested) {
-                s_balance_requested = (send_balance_request() == ESP_OK);
-            }
-#endif
 
             /* Free while we're here anyway -- no PPP session up yet to
              * disturb, and this runs on every retry, i.e. exactly when the
@@ -1321,7 +1134,7 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
 
 esp_err_t cellular_publish_status(void) {
     char report[400];
-    build_status_report_verbose(report, sizeof(report), "up");
+    build_status_report_verbose(report, sizeof(report));
     return cellular_mqtt_publish(s_config.pub_topic, report, 0, false);
 }
 
