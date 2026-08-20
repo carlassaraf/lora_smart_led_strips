@@ -39,7 +39,7 @@ _Static_assert(FRAME_PARTITION_FRAME_SIZE == RGB_STRIP_BYTES_PER_STRIP,
 /** @name Ping-pong mode defaults
  * @{
  */
-#define PINGPONG_BALL_SIZE       3U   /**< Pixels wide -- fixed, not currently a separate command. */
+#define PINGPONG_BALL_SIZE       1U   /**< Pixels wide -- fixed, not currently a separate command. */
 #define PINGPONG_DEFAULT_STEP_MS 100U /**< Fallback step interval if ROT is currently 0 when "PPG1" is issued -- a 0 interval would just freeze the ball. */
 /** @} */
 
