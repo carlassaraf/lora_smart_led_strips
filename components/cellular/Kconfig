@@ -130,6 +130,30 @@ menu "Cellular Modem (A76XX)"
             or a boot-uptime marker (matching the serial log's own
             "(123456)" ms-since-boot format) if a sync hasn't completed yet.
 
+    config CELLULAR_GPS_BOOT_ENABLE
+        bool "Include a GPS location in the one-time boot SMS"
+        default y
+        help
+            On boot, before dialing the data connection, powers on the
+            modem's GNSS engine (AT+CGNSSPWR=1) and polls AT+CGPSINFO for a
+            fix, appending a Google Maps link to the one-time "Device booted
+            up" SMS if one lands within CELLULAR_GPS_FIX_TIMEOUT_MS (falls
+            back to "GPS: no fix" otherwise). Disable on boards with no GNSS
+            antenna wired up -- the boot SMS reverts to plain "Device booted
+            up", sent as soon as possible instead of waiting on GPS.
+
+    config CELLULAR_GPS_FIX_TIMEOUT_MS
+        int "Max time to wait for a GPS fix before sending the boot SMS without one (ms)"
+        default 90000
+        depends on CELLULAR_GPS_BOOT_ENABLE
+        help
+            Bounds how long SV_CONNECT holds off dialing data at boot while
+            waiting for AT+CGPSINFO to report a fix. A cold-start fix with a
+            clear sky view typically lands well within this; indoors, or with
+            no antenna, it never will -- so this must be generous enough for
+            a real fix but still finite. Once it elapses, the boot SMS is
+            sent with "GPS: no fix" and normal connection setup proceeds.
+
     config CELLULAR_DISABLE_DATA_CONNECTION
         bool "Disable the PPP/MQTT data connection (SMS-only test mode)"
         default n

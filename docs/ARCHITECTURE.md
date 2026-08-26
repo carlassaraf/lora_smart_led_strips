@@ -89,7 +89,7 @@ regardless of which internal task triggered it.
 | State | Does | Advances to `CONNECT`/`MQTT` when | Falls back to `TEARDOWN`/`CREATE_DCE` when |
 |---|---|---|---|
 | `SV_CREATE_DCE` | Builds the PPP netif + DTE/DCE (`esp_modem_new_dev`, SIM7600 personality); disables modem command echo | DCE created → `SV_CONNECT` | Either call fails → log, delay 5s, retry |
-| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); sends any pending boot/giving-up SMS notification; if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
+| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); runs the boot sequence (GPS fix + "Device booted up" SMS, §3.6.2) and sends any pending giving-up SMS notification; parks here (holding off dialing data) until the boot sequence resolves; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
 | `SV_MQTT` | Starts esp-mqtt; waits (bounded) for the subscribe ack; sends a pending "connection restored" notification if one is armed; blocks **indefinitely** until the connection is actually lost | (stays here — `READY`/`MQTT_DATA` are posted from `mqtt_event_handler` without a state change) | `start_mqtt()` failing, no subscribe ack in time, `BIT_MQTT_LOST`, or `BIT_PPP_LOST_IP` → `SV_TEARDOWN` |
 | `SV_TEARDOWN` | Stops MQTT, back to `COMMAND` mode. If this teardown was self-inflicted (§3.7), retries immediately without counting it as a failure. Otherwise increments the failure counter, decides retry-vs-reset (§3.4) | n/a | `s_failures < CELLULAR_RECONNECT_MAX_ATTEMPTS` → retry `SV_CONNECT` (3s delay). Otherwise reset the modem and → `SV_CREATE_DCE` |
 
@@ -202,7 +202,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 
 | Event | Text | Sent from | Notes |
 |---|---|---|---|
-| Boot | `Device booted up` | First `SV_CONNECT` pass, tried *before* `check_sms()` | Only consumed once an actual send succeeds — right after boot the modem is frequently not registered yet, so this silently retries on later passes rather than being lost. Tried before `check_sms()` specifically so it isn't delayed behind that call's own ~10s AT+CMGL timeout when the modem isn't responsive yet. |
+| Boot | `Device booted up. Location: https://maps.google.com/?q=<lat>,<lon>` (or `Device booted up. GPS: no fix`, or plain `Device booted up` with `CELLULAR_GPS_BOOT_ENABLE` off) | First `SV_CONNECT` pass(es), tried *before* `check_sms()` | See §3.6.2 — `SV_CONNECT` now holds off dialing data until this resolves (fix-or-timeout, then the send itself), rather than firing once and moving on regardless. |
 | Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | Fires on **every** genuine connect — the first one after boot and every recovery look identical from here, both get it (`s_connected_notified`, reset to false only when `CELLULAR_EVENT_LOST` actually fires). "As close as possible" to actually connecting, at the cost of one extra deliberate PPP blip immediately after (§3.7) — sending it requires briefly leaving DATA mode. |
 | Lost | `Connection lost` | `SV_TEARDOWN`, when `CELLULAR_EVENT_LOST` fires | Gated on `s_ever_connected` (§3.6.1) so it never fires for the initial post-boot connection attempts. |
 | Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Same retry-until-success pattern as the boot notification. |
@@ -262,6 +262,48 @@ depend on either SMS.
 true — a device still trying to get online for the first time after a power
 cycle isn't *losing* anything, and used to send a confusing "Connection
 lost" text before it had ever connected once.
+
+#### 3.6.2 Boot-time GPS fix (`run_boot_sequence()`)
+
+When `CONFIG_CELLULAR_GPS_BOOT_ENABLE` is on (the default), the one-time
+"Device booted up" SMS carries a Google-Maps link for wherever the device
+was powered on. Getting a GNSS fix is slow (real cold starts run tens of
+seconds to a couple of minutes) and requires `COMMAND` mode the whole
+time, which conflicts with a live `DATA`/MQTT session — so this only ever
+runs *before* the first data dial, entirely inside `SV_CONNECT`'s existing
+free `COMMAND`-mode window, never once connected:
+
+- `acquire_boot_gps()` advances one step per `SV_CONNECT` pass: first call
+  sends `AT+CGNSSPWR=1` (powers the GNSS engine on); every call after that
+  polls `AT+CGPSINFO`, until either a fix lands or
+  `CELLULAR_GPS_FIX_TIMEOUT_MS` (default 90s, timed from the power-on, not a
+  poll count — so it means what it says regardless of how long each pass
+  actually takes) elapses. Either way it powers the GNSS engine back off
+  (`AT+CGNSSPWR=0`) the moment it's done — it's only ever needed for this
+  one boot-time attempt.
+- `run_boot_sequence()` wraps that: once `acquire_boot_gps()` is done (fix or
+  timeout), it composes and sends the SMS via `send_boot_notification_now()`,
+  retrying the *send itself* (not the GPS side again) up to
+  `BOOT_SEND_MAX_RETRIES` (10) further passes if it fails (e.g. modem not
+  yet registered) before giving up and letting `SV_CONNECT` proceed anyway.
+- `SV_CONNECT` holds off dialing data (`vTaskDelay(3s)`, loop back) for as
+  long as `run_boot_sequence()` returns `false` — so first connect, and
+  therefore MQTT coming up, is delayed by roughly however long the GPS fix
+  (or its timeout) takes. This is deliberate: doing it any other way would
+  mean either blocking the whole task for minutes at once (bad — `check_sms`
+  would go unserviced that whole time), or trying to piggyback the fix onto
+  `notify_connected_if_pending()` (§3.6) the way the plain boot notification
+  used to, which only gets `CONNECTED_NOTIFY_MAX_ATTEMPTS` (3) forced
+  reconnects once data is already up — nowhere near enough for a real fix,
+  and each attempt costs a disruptive live-session teardown to boot.
+- If the send genuinely never succeeds (giving up after
+  `BOOT_SEND_MAX_RETRIES`), `s_boot_notified` stays `false` and `SV_CONNECT`
+  proceeds to dial data regardless — `attempt_boot_notification()` (called
+  from `notify_connected_if_pending()`) still picks it back up later, same
+  fallback as before this feature existed. A SIM with no SMS service, or a
+  board with no GNSS antenna wired up (`CELLULAR_GPS_BOOT_ENABLE=n` skips
+  GNSS entirely and sends plain `Device booted up` as soon as the modem is
+  registered), can never block data connectivity forever either way.
 
 ### 3.7 Self-inflicted disconnects (`s_deliberate_suspend`)
 
