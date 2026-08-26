@@ -395,7 +395,7 @@ static void build_status_report(char *buf, size_t buf_size) {
 
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
-             "PWR=%dmV/%dmA LED=%s\n"
+             "PWR=%dmV/%dmA Luminaria=%s\n"
              "FRAMES=%u/%u",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
@@ -434,7 +434,7 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
 
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
-             "Power sense: %dmV, %dmA. LED indicator: %s.\n"
+             "Power sense: %dmV, %dmA. Luminaria: %s.\n"
              "Frames stored: %u of %u.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
