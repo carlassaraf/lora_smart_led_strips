@@ -125,10 +125,39 @@ static bool                     s_deliberate_suspend = false;
  *  loss of anything and would otherwise send a confusing "Connection lost"
  *  notification before the device ever connected once. */
 static bool                     s_ever_connected = false;
-/** Sends the one-time "Device booted up" SMS (plain text) from the first
- *  free COMMAND-mode window in SV_CONNECT (see check_sms()) rather than at
- *  boot itself, since the modem isn't guaranteed responsive yet that early. */
+/** Sends the one-time "Device booted up" SMS (plain text, optionally with a
+ *  GPS location -- see run_boot_sequence()) from the first free COMMAND-mode
+ *  window in SV_CONNECT (see check_sms()) rather than at boot itself, since
+ *  the modem isn't guaranteed responsive yet that early. */
 static bool                     s_boot_notified = false;
+/** Set once the boot-time GPS fix attempt is fully resolved -- either a fix
+ *  landed in s_boot_gps_location, or CELLULAR_GPS_FIX_TIMEOUT_MS elapsed
+ *  without one (s_boot_gps_location stays empty, boot SMS falls back to "no
+ *  fix"). Set true immediately, with no GNSS ever powered on, when
+ *  CONFIG_CELLULAR_GPS_BOOT_ENABLE is off. See acquire_boot_gps(). */
+static bool                     s_boot_gps_done = false;
+/** True while AT+CGNSSPWR=1 has been sent and the GNSS engine hasn't been
+ *  powered back off yet -- guards acquire_boot_gps() against re-sending the
+ *  power-on command on every call, and tells it whether AT+CGNSSPWR=0 is
+ *  owed once s_boot_gps_done is set. */
+static bool                     s_boot_gps_pwr_on = false;
+/** esp_timer_get_time() timestamp (us) of the AT+CGNSSPWR=1 that started the
+ *  boot fix attempt -- acquire_boot_gps() bounds itself against this, not a
+ *  poll count, so CELLULAR_GPS_FIX_TIMEOUT_MS means what it says regardless
+ *  of how long each SV_CONNECT pass (check_sms()'s AT+CMGL timeout, etc.)
+ *  actually takes. */
+static int64_t                  s_boot_gps_start_us = 0;
+/** Google-Maps link ("https://maps.google.com/?q=<lat>,<lon>") once
+ *  acquire_boot_gps() gets a fix; empty until then, and forever if it times
+ *  out first. Folded into the one-time "Device booted up" SMS -- see
+ *  send_boot_notification_now(). */
+static char                     s_boot_gps_location[48] = {0};
+/** Extra SV_CONNECT passes spent retrying just the SMS send once
+ *  s_boot_gps_done is already true -- bounded by BOOT_SEND_MAX_RETRIES so a
+ *  SIM with no SMS service (send never succeeds) can't hold up dialing data
+ *  forever. See run_boot_sequence(). */
+static uint8_t                  s_boot_send_retries = 0;
+#define BOOT_SEND_MAX_RETRIES 10U
 /** Set when giving up after CELLULAR_MAX_RESET_CYCLES; consumed (SMS sent)
  *  from the next SV_CONNECT window rather than immediately -- right after a
  *  modem reset it's rarely responsive enough yet to actually send anything. */
@@ -536,15 +565,161 @@ static bool notify_numbers(const char *text) {
 }
 
 /**
- * @brief Sends the one-time "Device booted up" notification (plain text).
- * @note The single place both of s_boot_notified's callers (SV_CONNECT's
- *       free window and notify_connected_if_pending()) go through, so they
- *       share one retry-until-success attempt instead of racing into two
- *       sends of the same one-shot message.
+ * @brief Converts one NMEA-style ddmm.mmmmmm/dddmm.mmmmmm coordinate (as
+ *        returned by AT+CGPSINFO, before the N/S/E/W sign is applied) to
+ *        signed decimal degrees.
+ * @note Works for both 2-digit (latitude) and 3-digit (longitude) degree
+ *       fields -- minutes are always exactly 2 digits before the decimal
+ *       point, so truncating at the hundreds place cleanly separates
+ *       degrees from minutes either way.
+ */
+static double nmea_coord_to_decimal(double raw) {
+    double degrees = (double)((long)(raw / 100.0));
+    double minutes = raw - degrees * 100.0;
+    return degrees + minutes / 60.0;
+}
+
+/**
+ * @brief Parses one AT+CGPSINFO response ("+CGPSINFO:
+ *        [<lat>],[<N/S>],[<log>],[<E/W>],[<date>],[<UTC time>],[<alt>],
+ *        [<speed>],[<course>]") and, if the GNSS has a fix, writes a
+ *        Google-Maps link ("https://maps.google.com/?q=<lat>,<lon>") to
+ *        `out`.
+ * @return true if `out` was filled in; false if the fields are still empty
+ *         (no fix yet -- not an error, just "keep polling") or the line
+ *         couldn't be found/parsed at all.
+ */
+static bool parse_cgpsinfo(const char *resp, char *out, size_t out_size) {
+    const char *p = strstr(resp, "+CGPSINFO:");
+    if (!p) return false;
+    p += strlen("+CGPSINFO:");
+    char lat_s[16] = {0}, lon_s[16] = {0};
+    char ns = 0, ew = 0;
+    if (sscanf(p, " %15[^,],%c,%15[^,],%c", lat_s, &ns, lon_s, &ew) != 4) {
+        return false; /* empty fields -- GNSS hasn't locked yet */
+    }
+    double lat = nmea_coord_to_decimal(atof(lat_s));
+    double lon = nmea_coord_to_decimal(atof(lon_s));
+    if (ns == 'S') lat = -lat;
+    if (ew == 'W') lon = -lon;
+    snprintf(out, out_size, "https://maps.google.com/?q=%.6f,%.6f", lat, lon);
+    return true;
+}
+
+/**
+ * @brief Advances the boot-time GPS fix attempt by one step: power on the
+ *        GNSS engine the first time it's called, then poll AT+CGPSINFO on
+ *        every call after that, until either a fix lands in
+ *        s_boot_gps_location or CELLULAR_GPS_FIX_TIMEOUT_MS elapses.
+ * @note One step per call (never blocks waiting for a fix itself) so it can
+ *       be driven from run_boot_sequence() on SV_CONNECT's existing
+ *       every-few-seconds cadence. Powers the GNSS engine back off the
+ *       moment s_boot_gps_done is reached, fix or not -- it's only ever
+ *       needed for this one boot-time attempt. A no-op once
+ *       s_boot_gps_done is set.
+ */
+static void acquire_boot_gps(void) {
+    if (s_boot_gps_done) return;
+#if CONFIG_CELLULAR_GPS_BOOT_ENABLE
+    if (!s_boot_gps_pwr_on) {
+        char resp[CONFIG_ESP_MODEM_C_API_STR_MAX];
+        if (esp_modem_at_raw(s_dce, "AT+CGNSSPWR=1\r", resp, "OK", "ERROR", 10000) != ESP_OK) {
+            ESP_LOGW(TAG, "GNSS power-on failed, boot SMS will skip GPS location");
+            s_boot_gps_done = true;
+            return;
+        }
+        s_boot_gps_pwr_on = true;
+        s_boot_gps_start_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "GNSS powered on, polling for a boot fix (timeout %dms)", CONFIG_CELLULAR_GPS_FIX_TIMEOUT_MS);
+        return; /* give the GNSS engine a moment before the first poll */
+    }
+
+    char resp[CONFIG_ESP_MODEM_C_API_STR_MAX];
+    if (esp_modem_at_raw(s_dce, "AT+CGPSINFO\r", resp, "OK", "ERROR", 10000) == ESP_OK &&
+        parse_cgpsinfo(resp, s_boot_gps_location, sizeof(s_boot_gps_location))) {
+        ESP_LOGI(TAG, "GPS fix acquired for boot SMS: %s", s_boot_gps_location);
+        s_boot_gps_done = true;
+    } else if (esp_timer_get_time() - s_boot_gps_start_us >= (int64_t)CONFIG_CELLULAR_GPS_FIX_TIMEOUT_MS * 1000) {
+        ESP_LOGW(TAG, "No GPS fix after %dms, boot SMS will report 'no fix'", CONFIG_CELLULAR_GPS_FIX_TIMEOUT_MS);
+        s_boot_gps_done = true; /* s_boot_gps_location stays empty */
+    }
+
+    if (s_boot_gps_done && s_boot_gps_pwr_on) {
+        esp_modem_at(s_dce, "AT+CGNSSPWR=0\r", NULL, 5000);
+        s_boot_gps_pwr_on = false;
+    }
+#else
+    s_boot_gps_done = true; /* feature disabled -- no GPS suffix in the boot SMS, nothing to wait for */
+#endif
+}
+
+/**
+ * @brief Composes and sends the one-time "Device booted up" SMS, folding in
+ *        the GPS fix from acquire_boot_gps() (a Maps link, or "no fix" if
+ *        CONFIG_CELLULAR_GPS_BOOT_ENABLE is on but none was acquired in
+ *        time) -- plain "Device booted up" when the feature is off.
+ * @return Same contract as notify_numbers(): true if sent (or nothing
+ *         configured), false to retry later.
+ */
+static bool send_boot_notification_now(void) {
+#if CONFIG_CELLULAR_GPS_BOOT_ENABLE
+    char msg[96];
+    if (s_boot_gps_location[0] != '\0') {
+        snprintf(msg, sizeof(msg), "Device booted up. Location: %s", s_boot_gps_location);
+    } else {
+        snprintf(msg, sizeof(msg), "Device booted up. GPS: no fix");
+    }
+    return notify_numbers(msg);
+#else
+    return notify_numbers("Device booted up");
+#endif
+}
+
+/**
+ * @brief Sends the one-time "Device booted up" notification.
+ * @note The single place both of s_boot_notified's callers (run_boot_sequence(),
+ *       via SV_CONNECT's free window, and notify_connected_if_pending()) go
+ *       through, so they share one retry-until-success attempt instead of
+ *       racing into two sends of the same one-shot message.
  */
 static void attempt_boot_notification(void) {
     if (s_boot_notified) return;
-    s_boot_notified = notify_numbers("Device booted up");
+    s_boot_notified = send_boot_notification_now();
+}
+
+/**
+ * @brief Runs (one step per call) the boot-time sequence -- GPS fix, then the
+ *        "Device booted up" send itself -- entirely within SV_CONNECT's free
+ *        COMMAND-mode window, before data ever dials.
+ * @note Doing this here rather than leaving it to notify_connected_if_pending()
+ *       (which only gets called once data is already up, and is bounded to
+ *       CONNECTED_NOTIFY_MAX_ATTEMPTS disruptive forced-reconnects) matters
+ *       because a real GPS fix can take far longer than that budget allows --
+ *       running it here instead costs nothing beyond the wait itself, since
+ *       there's no live PPP/MQTT session yet to disturb.
+ * @return true once SV_CONNECT is clear to dial data: either the SMS actually
+ *         went out, or BOOT_SEND_MAX_RETRIES were spent retrying just the
+ *         send after the GPS side resolved (fix or timeout) -- giving up
+ *         leaves s_boot_notified false, so attempt_boot_notification() still
+ *         picks it back up later via notify_connected_if_pending(), same as
+ *         before this function existed.
+ */
+static bool run_boot_sequence(void) {
+    if (s_boot_notified) return true; /* nothing left to wait for */
+
+    acquire_boot_gps();
+    if (!s_boot_gps_done) return false; /* still polling for a fix */
+
+    s_boot_notified = send_boot_notification_now();
+    if (s_boot_notified) return true;
+
+    s_boot_send_retries++;
+    if (s_boot_send_retries >= BOOT_SEND_MAX_RETRIES) {
+        ESP_LOGW(TAG, "Giving up on the boot SMS after %u send retries, proceeding without it for now",
+                 (unsigned)s_boot_send_retries);
+        return true; /* let SV_CONNECT dial data anyway; attempt_boot_notification() keeps retrying later */
+    }
+    return false;
 }
 
 /** @brief Case-insensitive match of a (possibly whitespace-padded) SMS body against CELLULAR_SMS_TRIGGER. */
@@ -841,13 +1016,12 @@ static void supervisor_task(void *arg) {
             /* Tried first, before check_sms() below -- that call can block
              * up to ~10s on its own AT+CMGL timeout when the modem isn't
              * responsive yet, and right after boot/a modem reset that's
-             * exactly the common case. Sending the notification first gets
-             * it out (once the modem *is* responsive enough) one retry
-             * cycle sooner than it otherwise would. Only consumed on an
-             * actual successful send -- an attempt this early frequently
-             * fails silently (not registered on the network yet), so this
-             * retries on the next SV_CONNECT pass rather than giving up. */
-            attempt_boot_notification();
+             * exactly the common case. Running the boot sequence first gets
+             * it moving (once the modem *is* responsive enough) one retry
+             * cycle sooner than it otherwise would. Each step (GPS power-on/
+             * poll, then the SMS send) that isn't ready yet just retries on
+             * the next SV_CONNECT pass -- see run_boot_sequence(). */
+            bool boot_seq_done = run_boot_sequence();
             if (s_notify_giving_up) {
                 s_notify_giving_up = !notify_numbers("Still offline after repeated reconnect/reset attempts, retrying");
             }
@@ -856,6 +1030,20 @@ static void supervisor_task(void *arg) {
              * disturb, and this runs on every retry, i.e. exactly when the
              * connection is broken and an SMS backup channel matters most. */
             check_sms();
+
+            if (!boot_seq_done) {
+                /* Still resolving the boot-time GPS fix and/or the "Device
+                 * booted up" send itself (see run_boot_sequence()) -- hold
+                 * off dialing data so the whole thing runs in this cheap
+                 * COMMAND-mode window instead of only getting
+                 * notify_connected_if_pending()'s far more limited,
+                 * disruptive retry budget once data is already up. Bounded
+                 * (CELLULAR_GPS_FIX_TIMEOUT_MS, then BOOT_SEND_MAX_RETRIES),
+                 * so this can only delay the first connect, never block it
+                 * forever. */
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                break;
+            }
 
             bool data_disabled =
 #if CONFIG_CELLULAR_DISABLE_DATA_CONNECTION
