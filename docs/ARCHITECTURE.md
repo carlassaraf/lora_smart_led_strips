@@ -21,6 +21,7 @@ test guide). Everything else under `docs/` is vendor reference material
 | `rgb_strip` | Thin RMT driver: pushes one pixel buffer to 3 GPIOs in lock-step. |
 | `frame_partition` | Flash-backed frame storage: read/write fixed-size frames from a dedicated partition, with the provisioned frame count persisted in NVS. |
 | `power_sense` | Reads a 12V-rail current sensor over ADC, reports present/absent. |
+| `temp_sense` | Reads an LM35 board-temperature sensor over ADC, reports degrees C. |
 | `led_indicator` | Single-GPIO status LED: on by itself shortly after boot, toggleable via `OUT` (§3.9). |
 | `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular`/`led_indicator` calls, forwards `frame_mngr` error reports back over MQTT. |
 
@@ -31,6 +32,7 @@ cellular_init(&config);                        // starts supervisor_task, SNTP
 frame_mngr_init();                             // starts frame_mngr_task
 frame_mngr_set_error_callback(on_frame_mngr_error);
 power_sense_init();
+temp_sense_init();
 esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
 ```
 
@@ -97,7 +99,7 @@ regardless of which internal task triggered it.
 
 - `CELLULAR_RECONNECT_MAX_ATTEMPTS` consecutive teardowns (default 3) before
   the modem itself gets reset (`AT+CRESET`, + an optional GPIO pulse if
-  `CELLULAR_HAS_RESET_GPIO` — disabled on current hardware, see §9).
+  `CELLULAR_HAS_RESET_GPIO` — disabled on current hardware, see §10).
 - `CELLULAR_MAX_RESET_CYCLES` consecutive reset cycles (default 5) that never
   reach `SV_MQTT` before giving up: posts `CELLULAR_EVENT_ERROR`, backs off
   60s, and arms a "still offline" SMS notification (`s_notify_giving_up`) —
@@ -190,7 +192,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
   command-mode window (every retry attempt, i.e. exactly when disconnected
   and the backup channel matters) — genuinely free, no live session
   disturbed. There is *no* periodic check while stably connected anymore
-  (an hourly forced check existed for a while and was removed — see §9);
+  (an hourly forced check existed for a while and was removed — see §10);
   if SMS access is needed while otherwise connected, use `NET0` (§3.8) to
   deliberately drop the connection first.
 - **Mailbox hygiene**: every check unconditionally deletes all stored SMS
@@ -215,7 +217,7 @@ start sending MQTT commands.
 
 **"MQTT connected" is not the authoritative "still connected right now"
 signal — `Connected and ready for commands` (MQTT) is.** Sending the SMS
-requires leaving DATA mode, which (§3.7/§9) always kills the session that
+requires leaving DATA mode, which (§3.7/§10) always kills the session that
 was *just* established, whether the send itself succeeds or not — so the
 SMS really means "the broker acked our subscribe a moment ago," not "we're
 connected as you read this." The MQTT log line has none of this cost (no
@@ -425,7 +427,7 @@ independent of the supervisor's state — no explicit hook needed. Every sync
 (best-effort — silently a no-op if MQTT isn't connected at that exact
 moment), so it's possible to tell whether it's working at all (relevant if
 an APN filters outbound UDP/123 while still allowing MQTT's TCP traffic
-through — see §9).
+through — see §10).
 
 **`on_sntp_synced()` runs on lwIP's own TCP/IP task, not `supervisor_task`**
 (`sntp_sync_time()` is invoked via `tcpip_callback()`) — that task's stack is
@@ -639,7 +641,7 @@ GPIO (default GPIO 25/26/27, `RGB_STRIP_GPIO_0/1/2`). No external managed
 component — reuses the same waveform approach as ESP-IDF's own `led_strip`
 example. On a per-channel transmit failure, it resets that one RMT channel
 (`rmt_disable`/`rmt_enable`) rather than giving up, since a wedged channel
-has been observed in practice (§9). Two ways to push a frame, both sharing
+has been observed in practice (§10). Two ways to push a frame, both sharing
 the same per-channel transmit/error-recovery logic (`show_one_channel()`):
 `rgb_strip_show()` mirrors one buffer to all three strips in lock-step (the
 common case — every `frame_mngr` mode except one); `rgb_strip_show_channels()`
@@ -680,7 +682,19 @@ the calibrated zero point, but a large current draw pushes the output
 higher (see the calibration constants), so confirm the expected maximum
 current stays within a voltage the ADC pin can safely see.
 
-## 8. Full command reference
+## 8. Component: `temp_sense`
+
+Single ADC1 oneshot reading (`TEMP_SENSE_ADC_CHANNEL`, default channel 3 =
+GPIO39) of an LM35 board-temperature sensor, reported in the status report
+alongside `power_sense`'s figures. Unlike the ACS712, the LM35 needs no
+empirical zero-point calibration — it's a fixed 10mV per degree C from 0V at
+0C (`TEMP_SENSE_MV_PER_C`) — so `temp_sense_calc_deci_c()` is a straight
+unit conversion, not a measured fit. Values are carried as deci-C (tenths of
+a degree, e.g. `253` for 25.3C) to keep one decimal place of resolution
+without floating point, the same integer-only approach `power_sense` uses
+for mV/mA.
+
+## 9. Full command reference
 
 | Cmd | Payload | MQTT | SMS | Handler |
 |---|---|---|---|---|
@@ -706,7 +720,7 @@ Command letters are **case-sensitive over MQTT** (must be exact uppercase,
 e.g. `FRM5` not `frm5`) and **case-insensitive over SMS** (uppercased before
 dispatch, since it's normally hand-typed) — see §3.5/§3.6.
 
-## 9. Known issues, caveats & deliberately-not-done
+## 10. Known issues, caveats & deliberately-not-done
 
 - **Default event-loop task stack overflow (root-caused, fixed)**: the
   device reliably crash-rebooted a few hundred ms after any MQTT command was
@@ -797,7 +811,7 @@ dispatch, since it's normally hand-typed) — see §3.5/§3.6.
   reset/PWRKEY pin didn't work reliably on this hardware and was backed out.
   Software `AT+CRESET` is the only reset mechanism actually in use.
 
-## 10. Configuration reference
+## 11. Configuration reference
 
 All Kconfig options live under `main/Kconfig` (MQTT broker/topic identity)
 and each component's own `Kconfig`. Notable ones not already covered above:
