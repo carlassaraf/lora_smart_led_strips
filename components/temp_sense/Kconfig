@@ -1,0 +1,24 @@
+menu "Temp Sense (LM35 board temperature)"
+
+    config TEMP_SENSE_ADC_CHANNEL
+        int "ADC1 channel the LM35 is wired to"
+        default 3
+        help
+            ADC1 *channel* number, not a GPIO number. Channel 0 = GPIO36
+            (silkscreened VP/SVP/A0), channel 3 = GPIO39 (silkscreened
+            VN/SVN/A3 -- the "AD3" this was built for), channel 6 = GPIO34,
+            channel 7 = GPIO35, etc. Check the ESP32 datasheet's ADC1
+            channel-to-GPIO table if wiring to something other than GPIO39.
+
+    config TEMP_SENSE_MV_PER_C
+        int "Sensor sensitivity: mV per degree C"
+        default 10
+        help
+            LM35's fixed characteristic: output rises linearly 10mV per
+            degree C, 0mV at 0C, no offset to calibrate out (unlike the
+            ACS712 in power_sense, which needs a measured zero point). Only
+            change this if the sensor is swapped for a different one with a
+            different scale factor (e.g. an LM35D variant still reads
+            10mV/C -- this would only need to change for an unrelated part).
+
+endmenu

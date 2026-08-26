@@ -2579,6 +2579,14 @@ CONFIG_POWER_SENSE_SENSITIVITY_MA=1500
 # end of Power Sense (12V rail via current sensor)
 
 #
+# Temp Sense (LM35 board temperature)
+#
+CONFIG_TEMP_SENSE_ADC_CHANNEL=3
+# default:
+CONFIG_TEMP_SENSE_MV_PER_C=10
+# end of Temp Sense (LM35 board temperature)
+
+#
 # RGB LED Strips
 #
 CONFIG_RGB_STRIP_LED_COUNT=100

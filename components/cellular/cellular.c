@@ -47,6 +47,7 @@
 #include "frame_mngr.h"
 #include "frame_partition.h"
 #include "power_sense.h"
+#include "temp_sense.h"
 #include "led_indicator.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -392,15 +393,16 @@ static void build_status_report(char *buf, size_t buf_size) {
 
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
+    int temp_deci_c = temp_sense_read_deci_c();
 
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
-             "PWR=%dmV/%dmA Luminaria=%s\n"
+             "PWR=%dmV/%dmA TEMP=%d.%uC Luminaria=%s\n"
              "FRAMES=%u/%u",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
-             pwr_mv, pwr_ma,
+             pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "ON" : "OFF",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
@@ -431,15 +433,16 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
 
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
+    int temp_deci_c = temp_sense_read_deci_c();
 
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
-             "Power sense: %dmV, %dmA. Luminaria: %s.\n"
+             "Power sense: %dmV, %dmA. Temp sense: %d.%uC. Luminaria: %s.\n"
              "Frames stored: %u of %u.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
              mode_label_verbose(&fm),
-             pwr_mv, pwr_ma,
+             pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "on" : "off",
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
 }
