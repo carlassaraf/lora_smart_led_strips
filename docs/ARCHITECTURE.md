@@ -32,7 +32,7 @@ cellular_init(&config);                        // starts supervisor_task, SNTP
 frame_mngr_init();                             // starts frame_mngr_task
 frame_mngr_set_error_callback(on_frame_mngr_error);
 power_sense_init();
-temp_sense_init();
+temp_sense_init(power_sense_get_adc_handle());  // shares power_sense's ADC1 unit -- see §8
 esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
 ```
 
@@ -91,7 +91,7 @@ regardless of which internal task triggered it.
 | State | Does | Advances to `CONNECT`/`MQTT` when | Falls back to `TEARDOWN`/`CREATE_DCE` when |
 |---|---|---|---|
 | `SV_CREATE_DCE` | Builds the PPP netif + DTE/DCE (`esp_modem_new_dev`, SIM7600 personality); disables modem command echo | DCE created → `SV_CONNECT` | Either call fails → log, delay 5s, retry |
-| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); runs the boot sequence (GPS fix + "Device booted up" SMS, §3.6.2) and sends any pending giving-up SMS notification; parks here (holding off dialing data) until the boot sequence resolves; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
+| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); runs the boot sequence (GPS fix, then a best-effort "Device booted up" SMS send, §3.6.2) and sends any pending giving-up SMS notification; parks here (holding off dialing data) only until the GPS side resolves — the SMS send itself is never a reason to keep waiting; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
 | `SV_MQTT` | Starts esp-mqtt; waits (bounded) for the subscribe ack; sends a pending "connection restored" notification if one is armed; blocks **indefinitely** until the connection is actually lost | (stays here — `READY`/`MQTT_DATA` are posted from `mqtt_event_handler` without a state change) | `start_mqtt()` failing, no subscribe ack in time, `BIT_MQTT_LOST`, or `BIT_PPP_LOST_IP` → `SV_TEARDOWN` |
 | `SV_TEARDOWN` | Stops MQTT, back to `COMMAND` mode. If this teardown was self-inflicted (§3.7), retries immediately without counting it as a failure. Otherwise increments the failure counter, decides retry-vs-reset (§3.4) | n/a | `s_failures < CELLULAR_RECONNECT_MAX_ATTEMPTS` → retry `SV_CONNECT` (3s delay). Otherwise reset the modem and → `SV_CREATE_DCE` |
 
@@ -204,7 +204,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 
 | Event | Text | Sent from | Notes |
 |---|---|---|---|
-| Boot | `Device booted up. Location: https://maps.google.com/?q=<lat>,<lon>` (or `Device booted up. GPS: no fix`, or plain `Device booted up` with `CELLULAR_GPS_BOOT_ENABLE` off) | First `SV_CONNECT` pass(es), tried *before* `check_sms()` | See §3.6.2 — `SV_CONNECT` now holds off dialing data until this resolves (fix-or-timeout, then the send itself), rather than firing once and moving on regardless. |
+| Boot | `Device booted up. Location: https://maps.google.com/?q=<lat>,<lon>` (or `Device booted up. GPS: no fix`, or plain `Device booted up` with `CELLULAR_GPS_BOOT_ENABLE` off) | First `SV_CONNECT` pass(es), tried *before* `check_sms()` | See §3.6.2 — `SV_CONNECT` holds off dialing data until the GPS side resolves (fix-or-timeout) only; the send itself is best-effort and retried later via `notify_connected_if_pending()` if it doesn't go out here. |
 | Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | Fires on **every** genuine connect — the first one after boot and every recovery look identical from here, both get it (`s_connected_notified`, reset to false only when `CELLULAR_EVENT_LOST` actually fires). "As close as possible" to actually connecting, at the cost of one extra deliberate PPP blip immediately after (§3.7) — sending it requires briefly leaving DATA mode. |
 | Lost | `Connection lost` | `SV_TEARDOWN`, when `CELLULAR_EVENT_LOST` fires | Gated on `s_ever_connected` (§3.6.1) so it never fires for the initial post-boot connection attempts. |
 | Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Same retry-until-success pattern as the boot notification. |
@@ -278,34 +278,46 @@ free `COMMAND`-mode window, never once connected:
 - `acquire_boot_gps()` advances one step per `SV_CONNECT` pass: first call
   sends `AT+CGNSSPWR=1` (powers the GNSS engine on); every call after that
   polls `AT+CGPSINFO`, until either a fix lands or
-  `CELLULAR_GPS_FIX_TIMEOUT_MS` (default 90s, timed from the power-on, not a
+  `CELLULAR_GPS_FIX_TIMEOUT_MS` (default 45s, timed from the power-on, not a
   poll count — so it means what it says regardless of how long each pass
   actually takes) elapses. Either way it powers the GNSS engine back off
   (`AT+CGNSSPWR=0`) the moment it's done — it's only ever needed for this
-  one boot-time attempt.
+  one boot-time attempt. The default is kept comfortably under
+  `frame_mngr`'s own `DISCONNECTED_FALLBACK_MS` (60s) — see the note below.
 - `run_boot_sequence()` wraps that: once `acquire_boot_gps()` is done (fix or
-  timeout), it composes and sends the SMS via `send_boot_notification_now()`,
-  retrying the *send itself* (not the GPS side again) up to
-  `BOOT_SEND_MAX_RETRIES` (10) further passes if it fails (e.g. modem not
-  yet registered) before giving up and letting `SV_CONNECT` proceed anyway.
-- `SV_CONNECT` holds off dialing data (`vTaskDelay(3s)`, loop back) for as
-  long as `run_boot_sequence()` returns `false` — so first connect, and
-  therefore MQTT coming up, is delayed by roughly however long the GPS fix
-  (or its timeout) takes. This is deliberate: doing it any other way would
-  mean either blocking the whole task for minutes at once (bad — `check_sms`
-  would go unserviced that whole time), or trying to piggyback the fix onto
-  `notify_connected_if_pending()` (§3.6) the way the plain boot notification
-  used to, which only gets `CONNECTED_NOTIFY_MAX_ATTEMPTS` (3) forced
-  reconnects once data is already up — nowhere near enough for a real fix,
-  and each attempt costs a disruptive live-session teardown to boot.
-- If the send genuinely never succeeds (giving up after
-  `BOOT_SEND_MAX_RETRIES`), `s_boot_notified` stays `false` and `SV_CONNECT`
-  proceeds to dial data regardless — `attempt_boot_notification()` (called
-  from `notify_connected_if_pending()`) still picks it back up later, same
-  fallback as before this feature existed. A SIM with no SMS service, or a
-  board with no GNSS antenna wired up (`CELLULAR_GPS_BOOT_ENABLE=n` skips
-  GNSS entirely and sends plain `Device booted up` as soon as the modem is
-  registered), can never block data connectivity forever either way.
+  timeout), it makes one best-effort attempt at the SMS via
+  `send_boot_notification_now()` and returns immediately either way. Unlike
+  the GPS fix itself, the *send* succeeding is not required before
+  `SV_CONNECT` proceeds — a SIM with no SMS service, or a modem not yet
+  registered, has nothing to do with whether the data connection should
+  dial. If the send fails here, `s_boot_notified` stays `false` and
+  `attempt_boot_notification()` (called from `notify_connected_if_pending()`,
+  §3.6) picks it back up every ~5s once MQTT is up, same fallback as before
+  this feature existed.
+- `SV_CONNECT` holds off dialing data (`vTaskDelay(3s)`, loop back) only for
+  as long as `run_boot_sequence()` returns `false` — i.e. only while the GPS
+  fix is still being polled. So first connect, and therefore MQTT coming up,
+  is delayed by roughly however long the GPS fix (or its timeout) takes, but
+  never by SMS delivery flakiness on top of that. This is deliberate: doing
+  it any other way would mean either blocking the whole task for the GPS
+  wait in one go (bad — `check_sms` would go unserviced that whole time), or
+  trying to piggyback the fix onto `notify_connected_if_pending()` (§3.6) the
+  way the plain boot notification used to, which only gets
+  `CONNECTED_NOTIFY_MAX_ATTEMPTS` (3) forced reconnects once data is already
+  up — nowhere near enough for a real fix, and each attempt costs a
+  disruptive live-session teardown to boot.
+- **RGB strip interaction**: `frame_mngr` shows a "still connecting"
+  indicator overlay on the strips from boot until `frame_mngr_set_link_up()`
+  fires (on `CELLULAR_EVENT_READY`, i.e. once MQTT is actually up), falling
+  back to normal looping after `DISCONNECTED_FALLBACK_MS` (60s) regardless.
+  Because the GPS wait sits *before* the data dial, it directly delays that
+  link-up signal — this is why `CELLULAR_GPS_FIX_TIMEOUT_MS` defaults well
+  under 60s: even a full GPS timeout leaves headroom for the PPP dial + MQTT
+  connect to still land before the strips would have given up and resumed
+  on their own anyway. A board with no GNSS antenna wired up
+  (`CELLULAR_GPS_BOOT_ENABLE=n` skips GNSS entirely and sends plain
+  `Device booted up` as soon as the modem is registered) never pays this
+  wait at all.
 
 ### 3.7 Self-inflicted disconnects (`s_deliberate_suspend`)
 
@@ -693,6 +705,15 @@ unit conversion, not a measured fit. Values are carried as deci-C (tenths of
 a degree, e.g. `253` for 25.3C) to keep one decimal place of resolution
 without floating point, the same integer-only approach `power_sense` uses
 for mV/mA.
+
+**Shares `power_sense`'s ADC1 unit handle** rather than creating its own:
+ESP-IDF's `adc_oneshot` driver exclusively claims a physical ADC unit on
+`adc_oneshot_new_unit()` and only releases it on `adc_oneshot_del_unit()`, so
+a second `new_unit()` call for `ADC_UNIT_1` fails outright. `main.c` calls
+`power_sense_init()` first, then `temp_sense_init(power_sense_get_adc_handle())`
+— `temp_sense` just registers its own channel (`adc_oneshot_config_channel()`)
+on that shared handle. Any future ADC1 consumer must do the same rather than
+calling `adc_oneshot_new_unit()` again.
 
 ## 9. Full command reference
 

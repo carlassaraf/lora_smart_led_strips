@@ -153,12 +153,6 @@ static int64_t                  s_boot_gps_start_us = 0;
  *  out first. Folded into the one-time "Device booted up" SMS -- see
  *  send_boot_notification_now(). */
 static char                     s_boot_gps_location[48] = {0};
-/** Extra SV_CONNECT passes spent retrying just the SMS send once
- *  s_boot_gps_done is already true -- bounded by BOOT_SEND_MAX_RETRIES so a
- *  SIM with no SMS service (send never succeeds) can't hold up dialing data
- *  forever. See run_boot_sequence(). */
-static uint8_t                  s_boot_send_retries = 0;
-#define BOOT_SEND_MAX_RETRIES 10U
 /** Set when giving up after CELLULAR_MAX_RESET_CYCLES; consumed (SMS sent)
  *  from the next SV_CONNECT window rather than immediately -- right after a
  *  modem reset it's rarely responsive enough yet to actually send anything. */
@@ -691,21 +685,22 @@ static void attempt_boot_notification(void) {
 }
 
 /**
- * @brief Runs (one step per call) the boot-time sequence -- GPS fix, then the
- *        "Device booted up" send itself -- entirely within SV_CONNECT's free
- *        COMMAND-mode window, before data ever dials.
- * @note Doing this here rather than leaving it to notify_connected_if_pending()
- *       (which only gets called once data is already up, and is bounded to
- *       CONNECTED_NOTIFY_MAX_ATTEMPTS disruptive forced-reconnects) matters
- *       because a real GPS fix can take far longer than that budget allows --
- *       running it here instead costs nothing beyond the wait itself, since
- *       there's no live PPP/MQTT session yet to disturb.
- * @return true once SV_CONNECT is clear to dial data: either the SMS actually
- *         went out, or BOOT_SEND_MAX_RETRIES were spent retrying just the
- *         send after the GPS side resolved (fix or timeout) -- giving up
- *         leaves s_boot_notified false, so attempt_boot_notification() still
- *         picks it back up later via notify_connected_if_pending(), same as
- *         before this function existed.
+ * @brief Runs (one step per call) the boot-time GPS fix attempt, entirely
+ *        within SV_CONNECT's free COMMAND-mode window before data ever
+ *        dials (GNSS is only queryable there -- see acquire_boot_gps()).
+ *        Makes a best-effort attempt to send the "Device booted up" SMS the
+ *        moment the GPS side resolves, but -- unlike GPS itself -- never
+ *        holds up dialing data on the *send* succeeding.
+ * @note Only the GPS fix/timeout is worth blocking the dial for here: it's
+ *       the one thing that can only happen in this COMMAND-mode window.
+ *       Whether the SMS actually got out has nothing to do with whether the
+ *       data connection should proceed, and a SIM with no SMS service (or a
+ *       modem not registered yet) shouldn't cost the device extra offline
+ *       time on top of the GPS wait -- notify_connected_if_pending() already
+ *       retries the send every ~5s once MQTT is up (see
+ *       attempt_boot_notification()), same as before GPS existed.
+ * @return true once SV_CONNECT is clear to dial data: the GPS side has
+ *         resolved (fix acquired, or CELLULAR_GPS_FIX_TIMEOUT_MS elapsed).
  */
 static bool run_boot_sequence(void) {
     if (s_boot_notified) return true; /* nothing left to wait for */
@@ -713,16 +708,8 @@ static bool run_boot_sequence(void) {
     acquire_boot_gps();
     if (!s_boot_gps_done) return false; /* still polling for a fix */
 
-    s_boot_notified = send_boot_notification_now();
-    if (s_boot_notified) return true;
-
-    s_boot_send_retries++;
-    if (s_boot_send_retries >= BOOT_SEND_MAX_RETRIES) {
-        ESP_LOGW(TAG, "Giving up on the boot SMS after %u send retries, proceeding without it for now",
-                 (unsigned)s_boot_send_retries);
-        return true; /* let SV_CONNECT dial data anyway; attempt_boot_notification() keeps retrying later */
-    }
-    return false;
+    s_boot_notified = send_boot_notification_now(); /* best-effort; retried later if this fails */
+    return true;
 }
 
 /** @brief Case-insensitive match of a (possibly whitespace-padded) SMS body against CELLULAR_SMS_TRIGGER. */
@@ -1021,9 +1008,10 @@ static void supervisor_task(void *arg) {
              * responsive yet, and right after boot/a modem reset that's
              * exactly the common case. Running the boot sequence first gets
              * it moving (once the modem *is* responsive enough) one retry
-             * cycle sooner than it otherwise would. Each step (GPS power-on/
-             * poll, then the SMS send) that isn't ready yet just retries on
-             * the next SV_CONNECT pass -- see run_boot_sequence(). */
+             * cycle sooner than it otherwise would. The GPS power-on/poll
+             * step retries on the next SV_CONNECT pass if it isn't done yet;
+             * the SMS send itself is a one-shot best effort once GPS
+             * resolves -- see run_boot_sequence(). */
             bool boot_seq_done = run_boot_sequence();
             if (s_notify_giving_up) {
                 s_notify_giving_up = !notify_numbers("Still offline after repeated reconnect/reset attempts, retrying");
@@ -1035,15 +1023,15 @@ static void supervisor_task(void *arg) {
             check_sms();
 
             if (!boot_seq_done) {
-                /* Still resolving the boot-time GPS fix and/or the "Device
-                 * booted up" send itself (see run_boot_sequence()) -- hold
-                 * off dialing data so the whole thing runs in this cheap
-                 * COMMAND-mode window instead of only getting
-                 * notify_connected_if_pending()'s far more limited,
-                 * disruptive retry budget once data is already up. Bounded
-                 * (CELLULAR_GPS_FIX_TIMEOUT_MS, then BOOT_SEND_MAX_RETRIES),
+                /* Still resolving the boot-time GPS fix itself (see
+                 * run_boot_sequence()) -- that's the only part worth holding
+                 * off dialing data for, since AT+CGPSINFO only works in this
+                 * COMMAND-mode window. Bounded by CELLULAR_GPS_FIX_TIMEOUT_MS,
                  * so this can only delay the first connect, never block it
-                 * forever. */
+                 * forever -- and is kept short enough to stay well under
+                 * frame_mngr's own DISCONNECTED_FALLBACK_MS, so the RGB
+                 * strips' "still connecting" indicator never outlasts its own
+                 * built-in timeout because of this wait. */
                 vTaskDelay(pdMS_TO_TICKS(3000));
                 break;
             }

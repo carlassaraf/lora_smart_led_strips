@@ -144,7 +144,7 @@ menu "Cellular Modem (A76XX)"
 
     config CELLULAR_GPS_FIX_TIMEOUT_MS
         int "Max time to wait for a GPS fix before sending the boot SMS without one (ms)"
-        default 90000
+        default 45000
         depends on CELLULAR_GPS_BOOT_ENABLE
         help
             Bounds how long SV_CONNECT holds off dialing data at boot while
@@ -153,6 +153,16 @@ menu "Cellular Modem (A76XX)"
             no antenna, it never will -- so this must be generous enough for
             a real fix but still finite. Once it elapses, the boot SMS is
             sent with "GPS: no fix" and normal connection setup proceeds.
+
+            Keep this comfortably under frame_mngr's own
+            DISCONNECTED_FALLBACK_MS (60s, frame_mngr.c) -- that's how long
+            the RGB strips show the "still connecting" indicator before
+            giving up and looping normally regardless of link state. A GPS
+            wait that runs past it means the strips sit on that indicator
+            for the full 60s on every boot even when the eventual connect
+            itself would have been quick; a lower value here leaves headroom
+            for the PPP dial and MQTT connect that still have to happen
+            after this timeout elapses.
 
     config CELLULAR_DISABLE_DATA_CONNECTION
         bool "Disable the PPP/MQTT data connection (SMS-only test mode)"
