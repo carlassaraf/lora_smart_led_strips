@@ -42,6 +42,7 @@
 #include "esp_netif_sntp.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
+#include "esp_app_desc.h"
 #include "esp_modem_api.h"
 #include "mqtt_client.h"
 #include "frame_mngr.h"
@@ -373,6 +374,17 @@ static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
 }
 
 /**
+ * @brief Firmware version string, as embedded at build time from the
+ *        project root's version.txt (ESP-IDF picks that up automatically
+ *        into esp_app_desc_t.version -- no other build-system wiring
+ *        needed). Bump version.txt before cutting a release build; this
+ *        always reports whatever was actually flashed, not a guess.
+ */
+static const char *firmware_version(void) {
+    return esp_app_get_description()->version;
+}
+
+/**
  * @brief Builds the "STA" SMS reply body: current display/loop state (from
  *        frame_mngr, a deliberate exception to this component otherwise
  *        being topic/content-agnostic -- a status report is inherently
@@ -392,13 +404,14 @@ static void build_status_report(char *buf, size_t buf_size) {
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "PWR=%dmV/%dmA TEMP=%d.%uC Luminaria=%s\n"
-             "FRAMES=%u/%u",
+             "FRAMES=%u/%u VER=%s",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
              pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "ON" : "OFF",
-             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
+             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
+             firmware_version());
 }
 
 /** @brief Plain-English name for an esp_modem network registration state code. */
@@ -432,13 +445,14 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
     snprintf(buf, buf_size,
              "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
              "Power sense: %dmV, %dmA. Temp sense: %d.%uC. Luminaria: %s.\n"
-             "Frames stored: %u of %u.",
+             "Frames stored: %u of %u. Firmware: %s.",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
              mode_label_verbose(&fm),
              pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "on" : "off",
-             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity());
+             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
+             firmware_version());
 }
 
 /**
@@ -519,7 +533,7 @@ static void message_prefix(char *buf, size_t len) {
 static esp_err_t send_sms_ts(const char *number, const char *text) {
     char prefix[64];
     message_prefix(prefix, sizeof(prefix));
-    char full[264]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s 181-byte compact status report (grown for NET=/mode-label state) */
+    char full[264]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s compact status report (grown for NET=/mode-label state, TEMP=, VER=) */
     snprintf(full, sizeof(full), "%s%s", prefix, text);
     esp_err_t err = esp_modem_send_sms(s_dce, number, full);
     if (err != ESP_OK) {
@@ -652,23 +666,26 @@ static void acquire_boot_gps(void) {
 
 /**
  * @brief Composes and sends the one-time "Device booted up" SMS, folding in
- *        the GPS fix from acquire_boot_gps() (a Maps link, or "no fix" if
+ *        the firmware version (see firmware_version()) and the GPS fix from
+ *        acquire_boot_gps() (a Maps link, or "no fix" if
  *        CONFIG_CELLULAR_GPS_BOOT_ENABLE is on but none was acquired in
- *        time) -- plain "Device booted up" when the feature is off.
+ *        time) -- just the version when the GPS feature is off.
  * @return Same contract as notify_numbers(): true if sent (or nothing
  *         configured), false to retry later.
  */
 static bool send_boot_notification_now(void) {
 #if CONFIG_CELLULAR_GPS_BOOT_ENABLE
-    char msg[96];
+    char msg[128];
     if (s_boot_gps_location[0] != '\0') {
-        snprintf(msg, sizeof(msg), "Device booted up. Location: %s", s_boot_gps_location);
+        snprintf(msg, sizeof(msg), "Device booted up. FW v%s. Location: %s", firmware_version(), s_boot_gps_location);
     } else {
-        snprintf(msg, sizeof(msg), "Device booted up. GPS: no fix");
+        snprintf(msg, sizeof(msg), "Device booted up. FW v%s. GPS: no fix", firmware_version());
     }
     return notify_numbers(msg);
 #else
-    return notify_numbers("Device booted up");
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Device booted up. FW v%s.", firmware_version());
+    return notify_numbers(msg);
 #endif
 }
 
@@ -1298,7 +1315,7 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
 
     char prefix[64];
     message_prefix(prefix, sizeof(prefix));
-    char full_payload[464]; /* message_prefix() (<=63 bytes) + the largest log line, cellular_publish_status()'s 400-byte verbose report */
+    char full_payload[464]; /* message_prefix() (<=63 bytes) + the largest log line, cellular_publish_status()'s verbose report (grown for Temp sense/Firmware lines) */
     snprintf(full_payload, sizeof(full_payload), "%s%s", prefix, payload);
 
     esp_err_t err = ESP_ERR_INVALID_STATE;
