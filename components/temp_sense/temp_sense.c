@@ -13,22 +13,24 @@ static const char *TAG = "temp_sense";
 #define TEMP_SENSE_ATTEN    ADC_ATTEN_DB_12
 #define TEMP_SENSE_BITWIDTH ADC_BITWIDTH_DEFAULT
 
+/** Borrowed from power_sense (see temp_sense_init()) -- NOT owned here, so
+ *  temp_sense must never call adc_oneshot_del_unit() on it. */
 static adc_oneshot_unit_handle_t s_adc_handle;
 static adc_cali_handle_t         s_cali_handle;
 static bool                      s_cali_enabled = false;
 
-esp_err_t temp_sense_init(void) {
-    adc_oneshot_unit_init_cfg_t init_cfg = {
-        .unit_id = ADC_UNIT_1,
-    };
-    esp_err_t err = adc_oneshot_new_unit(&init_cfg, &s_adc_handle);
-    if (err != ESP_OK) return err;
+esp_err_t temp_sense_init(adc_oneshot_unit_handle_t adc1_handle) {
+    if (!adc1_handle) {
+        ESP_LOGE(TAG, "no ADC1 handle given -- power_sense_init() must run first and succeed");
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_adc_handle = adc1_handle;
 
     adc_oneshot_chan_cfg_t chan_cfg = {
         .atten    = TEMP_SENSE_ATTEN,
         .bitwidth = TEMP_SENSE_BITWIDTH,
     };
-    err = adc_oneshot_config_channel(s_adc_handle, (adc_channel_t)CONFIG_TEMP_SENSE_ADC_CHANNEL, &chan_cfg);
+    esp_err_t err = adc_oneshot_config_channel(s_adc_handle, (adc_channel_t)CONFIG_TEMP_SENSE_ADC_CHANNEL, &chan_cfg);
     if (err != ESP_OK) return err;
 
     /* Calibration scheme differs by chip; ESP32 (original) only supports

@@ -8,23 +8,35 @@
  *       see CONFIG_TEMP_SENSE_MV_PER_C. Temperature is reported in tenths
  *       of a degree C (deci-C) to keep one decimal place of resolution
  *       without pulling in floating point.
+ *
+ * @note Shares power_sense's ADC1 unit handle (see temp_sense_init()) rather
+ *       than creating its own -- ESP-IDF's adc_oneshot driver only allows
+ *       one adc_oneshot_new_unit() claim per physical unit at a time, and
+ *       power_sense already holds ADC1's.
  */
 
 #ifndef TEMP_SENSE_H
 #define TEMP_SENSE_H
 
 #include "esp_err.h"
+#include "esp_adc/adc_oneshot.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @brief Set up the ADC1 channel (CONFIG_TEMP_SENSE_ADC_CHANNEL) used to
- *        read the LM35. Call once before temp_sense_read_mv()/_deci_c().
- * @return ESP_OK on success.
+ * @brief Registers the ADC1 channel (CONFIG_TEMP_SENSE_ADC_CHANNEL) used to
+ *        read the LM35 on the given, already-created ADC1 unit. Call once
+ *        before temp_sense_read_mv()/_deci_c(), after power_sense_init().
+ * @param adc1_handle The ADC1 unit handle from power_sense_get_adc_handle()
+ *                     -- temp_sense does not create a unit of its own (see
+ *                     the file-level @note): a second adc_oneshot_new_unit()
+ *                     claim on ADC1 would fail now that power_sense holds it.
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if adc1_handle is NULL
+ *         (power_sense_init() hasn't run yet or failed).
  */
-esp_err_t temp_sense_init(void);
+esp_err_t temp_sense_init(adc_oneshot_unit_handle_t adc1_handle);
 
 /**
  * @brief Takes a fresh ADC reading of the LM35's output.

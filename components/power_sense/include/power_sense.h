@@ -24,6 +24,7 @@
 #define POWER_SENSE_H
 
 #include "esp_err.h"
+#include "esp_adc/adc_oneshot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,21 @@ extern "C" {
  * @return ESP_OK on success.
  */
 esp_err_t power_sense_init(void);
+
+/**
+ * @brief Returns the ADC1 oneshot unit handle power_sense_init() created.
+ * @note ESP-IDF's adc_oneshot driver exclusively claims a physical ADC unit
+ *       the moment adc_oneshot_new_unit() is called for it, and only
+ *       releases the claim on adc_oneshot_del_unit() -- a second
+ *       adc_oneshot_new_unit(ADC_UNIT_1) call (e.g. from another component
+ *       that also needs ADC1) fails outright. Any other ADC1 consumer
+ *       (currently temp_sense) must reuse this handle -- passing it to
+ *       adc_oneshot_config_channel() for its own channel -- rather than
+ *       creating a unit of its own.
+ * @return The handle, or NULL if power_sense_init() hasn't run yet (or
+ *         failed before creating it).
+ */
+adc_oneshot_unit_handle_t power_sense_get_adc_handle(void);
 
 /**
  * @brief Takes a fresh ADC reading of the sensor's output.

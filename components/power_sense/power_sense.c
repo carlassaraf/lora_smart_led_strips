@@ -63,6 +63,10 @@ esp_err_t power_sense_init(void) {
     return ESP_OK;
 }
 
+adc_oneshot_unit_handle_t power_sense_get_adc_handle(void) {
+    return s_adc_handle;
+}
+
 int power_sense_read_mv(void) {
     int raw = 0;
     if (adc_oneshot_read(s_adc_handle, (adc_channel_t)CONFIG_POWER_SENSE_ADC_CHANNEL, &raw) != ESP_OK) {

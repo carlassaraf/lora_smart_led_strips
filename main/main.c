@@ -30,7 +30,7 @@ void app_main(void)
   frame_mngr_init();
   frame_mngr_set_error_callback(on_frame_mngr_error);
   power_sense_init();
-  temp_sense_init();
+  temp_sense_init(power_sense_get_adc_handle()); // shares power_sense's ADC1 unit -- see power_sense_get_adc_handle()
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
   led_indicator_init();
 }
