@@ -21,4 +21,23 @@ menu "Temp Sense (LM35 board temperature)"
             different scale factor (e.g. an LM35D variant still reads
             10mV/C -- this would only need to change for an unrelated part).
 
+    config TEMP_SENSE_OVERSAMPLE_COUNT
+        int "ADC samples averaged into each temperature reading"
+        default 64
+        range 1 256
+        help
+            temp_sense_read_mv() averages this many back-to-back
+            adc_oneshot_read() calls before converting to mV, instead of
+            trusting a single raw sample. A lone ESP32 ADC1 sample is noisy
+            enough on its own that a small-signal sensor like the LM35 (well
+            under 1V at everyday temperatures -- see the note on
+            TEMP_SENSE_ATTEN in temp_sense.c) can swing by tens of degrees
+            read to read, especially this close to an actively-transmitting
+            cellular modem. Averaging costs a handful of extra ADC
+            conversions (each only a few microseconds) per reading, which is
+            irrelevant next to how rarely temp_sense_read_deci_c() is
+            actually called (STA replies / status reports). Raise this
+            further if readings are still noisy; 1 disables averaging
+            entirely (matches the pre-oversampling behavior).
+
 endmenu

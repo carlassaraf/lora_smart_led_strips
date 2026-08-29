@@ -701,15 +701,33 @@ current stays within a voltage the ADC pin can safely see.
 
 ## 8. Component: `temp_sense`
 
-Single ADC1 oneshot reading (`TEMP_SENSE_ADC_CHANNEL`, default channel 3 =
-GPIO39) of an LM35 board-temperature sensor, reported in the status report
-alongside `power_sense`'s figures. Unlike the ACS712, the LM35 needs no
-empirical zero-point calibration — it's a fixed 10mV per degree C from 0V at
-0C (`TEMP_SENSE_MV_PER_C`) — so `temp_sense_calc_deci_c()` is a straight
-unit conversion, not a measured fit. Values are carried as deci-C (tenths of
-a degree, e.g. `253` for 25.3C) to keep one decimal place of resolution
+Single ADC1 reading (`TEMP_SENSE_ADC_CHANNEL`, default channel 3 = GPIO39,
+averaged over `TEMP_SENSE_OVERSAMPLE_COUNT` samples — see below) of an LM35
+board-temperature sensor, reported in the status report alongside
+`power_sense`'s figures. Unlike the ACS712, the LM35 needs no empirical
+zero-point calibration — it's a fixed 10mV per degree C from 0V at 0C
+(`TEMP_SENSE_MV_PER_C`) — so `temp_sense_calc_deci_c()` is a straight unit
+conversion, not a measured fit. Values are carried as deci-C (tenths of a
+degree, e.g. `253` for 25.3C) to keep one decimal place of resolution
 without floating point, the same integer-only approach `power_sense` uses
 for mV/mA.
+
+**Attenuation and oversampling, unlike `power_sense`**: the LM35's whole
+everyday-temperature output is a few hundred mV (400mV at 40C, topping out
+at 1500mV even at 150C) — much smaller than the ACS712's ~1.6V typical
+signal — so `temp_sense` uses `ADC_ATTEN_DB_6` (~150-1750mV characterized)
+rather than `power_sense`'s `ADC_ATTEN_DB_12` (~150-2450mV): the narrower
+range still comfortably covers the LM35's full span while giving the 12-bit
+ADC better resolution and characterization accuracy where readings actually
+fall. Separately, `temp_sense_read_mv()` averages
+`CONFIG_TEMP_SENSE_OVERSAMPLE_COUNT` (default 64) raw `adc_oneshot_read()`
+samples before converting — a single one-shot ESP32 ADC1 sample is noisy
+enough on its own (worse near an actively-transmitting cellular modem) that
+a signal this small can swing by tens of degrees read to read without it.
+Attenuation and oversampling fix different things: attenuation is about the
+ADC's characterization curve, oversampling is about sample-to-sample noise;
+`power_sense`'s much larger signal has historically made both less visible
+there, though the same one-shot-read pattern is still in place.
 
 **Shares `power_sense`'s ADC1 unit handle** rather than creating its own:
 ESP-IDF's `adc_oneshot` driver exclusively claims a physical ADC unit on
