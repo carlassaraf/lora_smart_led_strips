@@ -204,7 +204,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 
 | Event | Text | Sent from | Notes |
 |---|---|---|---|
-| Boot | `Device booted up. Location: https://maps.google.com/?q=<lat>,<lon>` (or `Device booted up. GPS: no fix`, or plain `Device booted up` with `CELLULAR_GPS_BOOT_ENABLE` off) | First `SV_CONNECT` pass(es), tried *before* `check_sms()` | See §3.6.2 — `SV_CONNECT` holds off dialing data until the GPS side resolves (fix-or-timeout) only; the send itself is best-effort and retried later via `notify_connected_if_pending()` if it doesn't go out here. |
+| Boot | `Device booted up. FW v<version>. Location: https://maps.google.com/?q=<lat>,<lon>` (or `...GPS: unavailable` / `...GPS: timed out`, or just `Device booted up. FW v<version>.` with `CELLULAR_GPS_BOOT_ENABLE` off) | First `SV_CONNECT` pass(es), tried *before* `check_sms()` | See §3.6.2 — `SV_CONNECT` holds off dialing data until the GPS side resolves (fix, power-on failure, or timeout) only; the send itself is best-effort and retried later via `notify_connected_if_pending()` if it doesn't go out here. |
 | Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | Fires on **every** genuine connect — the first one after boot and every recovery look identical from here, both get it (`s_connected_notified`, reset to false only when `CELLULAR_EVENT_LOST` actually fires). "As close as possible" to actually connecting, at the cost of one extra deliberate PPP blip immediately after (§3.7) — sending it requires briefly leaving DATA mode. |
 | Lost | `Connection lost` | `SV_TEARDOWN`, when `CELLULAR_EVENT_LOST` fires | Gated on `s_ever_connected` (§3.6.1) so it never fires for the initial post-boot connection attempts. |
 | Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Same retry-until-success pattern as the boot notification. |
@@ -284,6 +284,11 @@ free `COMMAND`-mode window, never once connected:
   (`AT+CGNSSPWR=0`) the moment it's done — it's only ever needed for this
   one boot-time attempt. The default is kept comfortably under
   `frame_mngr`'s own `DISCONNECTED_FALLBACK_MS` (60s) — see the note below.
+  If `AT+CGNSSPWR=1` itself fails, `s_boot_gps_pwr_failed` is set so
+  `send_boot_notification_now()` can tell that apart from a plain timeout in
+  the boot SMS ("GPS: unavailable" vs "GPS: timed out") — both leave
+  `s_boot_gps_location` empty, but only one means GNSS was never actually
+  polled, which is worth knowing without serial log access.
 - `run_boot_sequence()` wraps that: once `acquire_boot_gps()` is done (fix or
   timeout), it makes one best-effort attempt at the SMS via
   `send_boot_notification_now()` and returns immediately either way. Unlike

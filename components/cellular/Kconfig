@@ -137,8 +137,12 @@ menu "Cellular Modem (A76XX)"
             On boot, before dialing the data connection, powers on the
             modem's GNSS engine (AT+CGNSSPWR=1) and polls AT+CGPSINFO for a
             fix, appending a Google Maps link to the one-time "Device booted
-            up" SMS if one lands within CELLULAR_GPS_FIX_TIMEOUT_MS (falls
-            back to "GPS: no fix" otherwise). Disable on boards with no GNSS
+            up" SMS if one lands within CELLULAR_GPS_FIX_TIMEOUT_MS. If it
+            doesn't, the SMS says either "GPS: unavailable" (AT+CGNSSPWR=1
+            itself failed -- a module/wiring problem) or "GPS: timed out"
+            (GNSS powered on fine, just never got a fix in time) -- kept
+            distinct so the failure mode is diagnosable from the SMS alone,
+            without serial log access. Disable on boards with no GNSS
             antenna wired up -- the boot SMS reverts to plain "Device booted
             up", sent as soon as possible instead of waiting on GPS.
 
@@ -152,7 +156,7 @@ menu "Cellular Modem (A76XX)"
             clear sky view typically lands well within this; indoors, or with
             no antenna, it never will -- so this must be generous enough for
             a real fix but still finite. Once it elapses, the boot SMS is
-            sent with "GPS: no fix" and normal connection setup proceeds.
+            sent with "GPS: timed out" and normal connection setup proceeds.
 
             Keep this comfortably under frame_mngr's own
             DISCONNECTED_FALLBACK_MS (60s, frame_mngr.c) -- that's how long

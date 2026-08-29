@@ -133,10 +133,11 @@ static bool                     s_ever_connected = false;
  *  the modem isn't guaranteed responsive yet that early. */
 static bool                     s_boot_notified = false;
 /** Set once the boot-time GPS fix attempt is fully resolved -- either a fix
- *  landed in s_boot_gps_location, or CELLULAR_GPS_FIX_TIMEOUT_MS elapsed
- *  without one (s_boot_gps_location stays empty, boot SMS falls back to "no
- *  fix"). Set true immediately, with no GNSS ever powered on, when
- *  CONFIG_CELLULAR_GPS_BOOT_ENABLE is off. See acquire_boot_gps(). */
+ *  landed in s_boot_gps_location, AT+CGNSSPWR=1 itself failed
+ *  (s_boot_gps_pwr_failed), or CELLULAR_GPS_FIX_TIMEOUT_MS elapsed without a
+ *  fix (s_boot_gps_location stays empty either way). Set true immediately,
+ *  with no GNSS ever powered on, when CONFIG_CELLULAR_GPS_BOOT_ENABLE is
+ *  off. See acquire_boot_gps(). */
 static bool                     s_boot_gps_done = false;
 /** True while AT+CGNSSPWR=1 has been sent and the GNSS engine hasn't been
  *  powered back off yet -- guards acquire_boot_gps() against re-sending the
@@ -154,6 +155,12 @@ static int64_t                  s_boot_gps_start_us = 0;
  *  out first. Folded into the one-time "Device booted up" SMS -- see
  *  send_boot_notification_now(). */
 static char                     s_boot_gps_location[48] = {0};
+/** Set when acquire_boot_gps() resolves s_boot_gps_done with AT+CGNSSPWR=1
+ *  itself having failed (module/wiring problem -- GNSS was never actually
+ *  polled), as opposed to powering on fine but never landing a fix in time.
+ *  The one-time boot SMS can't otherwise tell these apart (both just leave
+ *  s_boot_gps_location empty) -- see send_boot_notification_now(). */
+static bool                     s_boot_gps_pwr_failed = false;
 /** Set when giving up after CELLULAR_MAX_RESET_CYCLES; consumed (SMS sent)
  *  from the next SV_CONNECT window rather than immediately -- right after a
  *  modem reset it's rarely responsive enough yet to actually send anything. */
@@ -635,7 +642,8 @@ static void acquire_boot_gps(void) {
     if (!s_boot_gps_pwr_on) {
         char resp[CONFIG_ESP_MODEM_C_API_STR_MAX];
         if (esp_modem_at_raw(s_dce, "AT+CGNSSPWR=1\r", resp, "OK", "ERROR", 10000) != ESP_OK) {
-            ESP_LOGW(TAG, "GNSS power-on failed, boot SMS will skip GPS location");
+            ESP_LOGW(TAG, "GNSS power-on failed, boot SMS will report GPS unavailable");
+            s_boot_gps_pwr_failed = true;
             s_boot_gps_done = true;
             return;
         }
@@ -666,10 +674,13 @@ static void acquire_boot_gps(void) {
 
 /**
  * @brief Composes and sends the one-time "Device booted up" SMS, folding in
- *        the firmware version (see firmware_version()) and the GPS fix from
- *        acquire_boot_gps() (a Maps link, or "no fix" if
- *        CONFIG_CELLULAR_GPS_BOOT_ENABLE is on but none was acquired in
- *        time) -- just the version when the GPS feature is off.
+ *        the firmware version (see firmware_version()) and the outcome of
+ *        acquire_boot_gps() -- a Maps link on a fix, "GPS: unavailable" if
+ *        AT+CGNSSPWR=1 itself failed (module/wiring problem -- distinct from
+ *        a timeout so this is diagnosable from the SMS alone, without serial
+ *        log access), or "GPS: timed out" if it powered on but no fix landed
+ *        within CELLULAR_GPS_FIX_TIMEOUT_MS. Just the version when the GPS
+ *        feature is off.
  * @return Same contract as notify_numbers(): true if sent (or nothing
  *         configured), false to retry later.
  */
@@ -678,8 +689,10 @@ static bool send_boot_notification_now(void) {
     char msg[128];
     if (s_boot_gps_location[0] != '\0') {
         snprintf(msg, sizeof(msg), "Device booted up. FW v%s. Location: %s", firmware_version(), s_boot_gps_location);
+    } else if (s_boot_gps_pwr_failed) {
+        snprintf(msg, sizeof(msg), "Device booted up. FW v%s. GPS: unavailable", firmware_version());
     } else {
-        snprintf(msg, sizeof(msg), "Device booted up. FW v%s. GPS: no fix", firmware_version());
+        snprintf(msg, sizeof(msg), "Device booted up. FW v%s. GPS: timed out", firmware_version());
     }
     return notify_numbers(msg);
 #else
