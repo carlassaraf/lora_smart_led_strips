@@ -9,6 +9,16 @@ static const char *TAG = "aht10_sense";
 
 static aht_t s_dev;
 
+/* CONFIG_AHT10_SENSE_I2C_ADDR_VCC is a bool Kconfig option -- ESP-IDF only
+ * #defines it (to 1) when enabled, leaving it completely undefined (not 0)
+ * when off, so it can't be read as a plain C expression like the int
+ * options below. Resolve it to a real constant here, at preprocess time. */
+#if CONFIG_AHT10_SENSE_I2C_ADDR_VCC
+#define AHT10_SENSE_I2C_ADDR AHT_I2C_ADDRESS_VCC
+#else
+#define AHT10_SENSE_I2C_ADDR AHT_I2C_ADDRESS_GND
+#endif
+
 esp_err_t aht10_sense_init(void) {
     esp_err_t err = i2cdev_init();
     /* Tolerate a bus already brought up by something else in the process --
@@ -24,7 +34,7 @@ esp_err_t aht10_sense_init(void) {
     s_dev.mode = AHT_MODE_NORMAL;
     s_dev.type = AHT_TYPE_AHT1x;
 
-    uint8_t addr = CONFIG_AHT10_SENSE_I2C_ADDR_VCC ? AHT_I2C_ADDRESS_VCC : AHT_I2C_ADDRESS_GND;
+    uint8_t addr = AHT10_SENSE_I2C_ADDR;
     err = aht_init_desc(&s_dev, addr, CONFIG_AHT10_SENSE_I2C_PORT,
                          CONFIG_AHT10_SENSE_SDA_GPIO, CONFIG_AHT10_SENSE_SCL_GPIO);
     if (err != ESP_OK) {
