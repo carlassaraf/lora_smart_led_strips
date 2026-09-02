@@ -414,14 +414,14 @@ static void build_status_report(char *buf, size_t buf_size) {
 
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
-             "PWR=%dmV/%dmA TEMP=%d.%uC Luminaria=%s\n"
+             "PWR=%dmV/%.2fA TEMP=%d.%uC Luminaria=%s\n"
              "TEMP=%.1fC\n"
              "HUM=%.1f%%\n"
              "FRAMES=%u/%u VER=%s",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
-             pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
+             pwr_mv, pwr_ma / 1000.0f, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "ON" : "OFF",
              aht_temp_c, aht_hum_pct,
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
