@@ -1,5 +1,6 @@
 #include "temp_sense.h"
 #include "sdkconfig.h"
+#include <stdlib.h>
 #include "esp_log.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
@@ -73,18 +74,22 @@ esp_err_t temp_sense_init(adc_oneshot_unit_handle_t adc1_handle) {
     return ESP_OK;
 }
 
-int temp_sense_read_mv(void) {
-    /* Averaged over CONFIG_TEMP_SENSE_OVERSAMPLE_COUNT raw samples rather
-     * than trusting a single one-shot read -- see the Kconfig help text.
-     * The LM35's whole everyday-temperature signal is a few hundred mV, so
-     * the same absolute sample-to-sample ADC noise that's negligible for
-     * power_sense's ~1.6V ACS712 signal is a large relative swing here. */
+/**
+ * @brief One "reading": CONFIG_TEMP_SENSE_OVERSAMPLE_COUNT raw ADC samples,
+ *        flat-averaged, converted to mV. This is the unit temp_sense_read_mv()
+ *        takes CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT of before trimming --
+ *        oversampling smooths ordinary sample-to-sample noise *within* one
+ *        reading, the outer trimmed mean catches rarer, larger excursions
+ *        (e.g. an RF burst from the cellular modem) that could still bias
+ *        even a single averaged reading if unlucky.
+ * @return mV, or a negative value on an ADC read error.
+ */
+static int read_one_mv(void) {
     int64_t raw_sum = 0;
     for (int i = 0; i < CONFIG_TEMP_SENSE_OVERSAMPLE_COUNT; i++) {
         int raw = 0;
         if (adc_oneshot_read(s_adc_handle, (adc_channel_t)CONFIG_TEMP_SENSE_ADC_CHANNEL, &raw) != ESP_OK) {
-            ESP_LOGW(TAG, "ADC read failed, reporting 0mV");
-            return 0;
+            return -1;
         }
         raw_sum += raw;
     }
@@ -100,6 +105,47 @@ int temp_sense_read_mv(void) {
         mv = (raw_avg * TEMP_SENSE_FALLBACK_FULLSCALE_MV) / 4095;
     }
     return mv;
+}
+
+/** @brief qsort() comparator for plain ints, ascending. */
+static int cmp_int(const void *a, const void *b) {
+    return *(const int *)a - *(const int *)b;
+}
+
+int temp_sense_read_mv(void) {
+    /* Take CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT independent readings (each
+     * already an oversampled average -- see read_one_mv()), sort them, and
+     * average everything except the CONFIG_TEMP_SENSE_SPIKE_TRIM_COUNT
+     * lowest and highest -- a simple trimmed mean, catching whatever spikes
+     * actually show up on a given call rather than assuming a fixed count
+     * always will. This costs CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT *
+     * CONFIG_TEMP_SENSE_OVERSAMPLE_COUNT ADC conversions total (still well
+     * under a millisecond), fine given this is only ever called for a
+     * status report, never in a hot loop. */
+    int samples[CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT];
+    for (int i = 0; i < CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT; i++) {
+        int mv = read_one_mv();
+        if (mv < 0) {
+            ESP_LOGW(TAG, "ADC read failed, reporting 0mV");
+            return 0;
+        }
+        samples[i] = mv;
+    }
+    qsort(samples, CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT, sizeof(int), cmp_int);
+
+    /* Defensive: never trim away every sample, however the two Kconfig
+     * values happen to be set relative to each other. */
+    int trim = CONFIG_TEMP_SENSE_SPIKE_TRIM_COUNT;
+    if (trim * 2 >= CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT) {
+        trim = (CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT - 1) / 2;
+    }
+    int64_t sum = 0;
+    int kept = 0;
+    for (int i = trim; i < CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT - trim; i++) {
+        sum += samples[i];
+        kept++;
+    }
+    return (int)(sum / kept) - CONFIG_TEMP_SENSE_OFFSET_MV;
 }
 
 int temp_sense_calc_deci_c(int mv) {
