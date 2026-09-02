@@ -10,6 +10,7 @@
 #include "frame_mngr.h"
 #include "power_sense.h"
 #include "temp_sense.h"
+#include "aht10_sense.h"
 #include "led_indicator.h"
 
 static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
@@ -31,6 +32,7 @@ void app_main(void)
   frame_mngr_set_error_callback(on_frame_mngr_error);
   power_sense_init();
   temp_sense_init(power_sense_get_adc_handle()); // shares power_sense's ADC1 unit -- see power_sense_get_adc_handle()
+  aht10_sense_init();
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
   led_indicator_init();
 }

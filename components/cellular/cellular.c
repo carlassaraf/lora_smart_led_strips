@@ -49,6 +49,7 @@
 #include "frame_partition.h"
 #include "power_sense.h"
 #include "temp_sense.h"
+#include "aht10_sense.h"
 #include "led_indicator.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -408,15 +409,21 @@ static void build_status_report(char *buf, size_t buf_size) {
     int pwr_ma = power_sense_calc_ma(pwr_mv);
     int temp_deci_c = temp_sense_read_deci_c();
 
+    float aht_temp_c = 0, aht_hum_pct = 0;
+    aht10_sense_read(&aht_temp_c, &aht_hum_pct); // 0/0 on error, same "report 0" convention as power_sense/temp_sense
+
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "PWR=%dmV/%dmA TEMP=%d.%uC Luminaria=%s\n"
+             "TEMP=%.1fC\n"
+             "HUM=%.1f%%\n"
              "FRAMES=%u/%u VER=%s",
              (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
              fm.rotate_reversed ? "-" : "", (unsigned)fm.rotate_ms,
              fm.loop_enabled ? "LOOP" : "MANUAL",
              pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "ON" : "OFF",
+             aht_temp_c, aht_hum_pct,
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
              firmware_version());
 }
@@ -547,7 +554,7 @@ static void message_prefix(char *buf, size_t len) {
 static esp_err_t send_sms_ts(const char *number, const char *text) {
     char prefix[64];
     message_prefix(prefix, sizeof(prefix));
-    char full[264]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s compact status report (grown for NET=/mode-label state, TEMP=, VER=) */
+    char full[300]; /* message_prefix() (<=63 bytes) + the largest SMS reply, build_status_report()'s compact status report (grown for NET=/mode-label state, TEMP=, VER=, AHT-TEMP=/AHT-HUM=) */
     snprintf(full, sizeof(full), "%s%s", prefix, text);
     esp_err_t err = esp_modem_send_sms(s_dce, number, full);
     if (err != ESP_OK) {
@@ -835,7 +842,7 @@ static void handle_one_sms(int index, const char *sender, const char *body) {
     if (!is_trusted_sender(sender)) {
         ESP_LOGW(TAG, "Ignoring SMS from untrusted sender %s", sender);
     } else if (body_matches_trigger(body)) {
-        char report[161];
+        char report[200]; // grown from the 160-char-SMS-sized 161 to fit the AHT-TEMP=/AHT-HUM= lines added by build_status_report()
         build_status_report(report, sizeof(report));
         ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
         send_sms_ts(sender, report);
