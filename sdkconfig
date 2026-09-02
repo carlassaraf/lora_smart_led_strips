@@ -2532,6 +2532,19 @@ CONFIG_CELLULAR_MQTT_USERNAME=""
 CONFIG_CELLULAR_MQTT_PASSWORD=""
 
 #
+# AHT10 Sense (ambient temperature & humidity)
+#
+# default:
+CONFIG_AHT10_SENSE_SDA_GPIO=21
+# default:
+CONFIG_AHT10_SENSE_SCL_GPIO=22
+# default:
+CONFIG_AHT10_SENSE_I2C_PORT=0
+# default:
+# CONFIG_AHT10_SENSE_I2C_ADDR_VCC is not set
+# end of AHT10 Sense (ambient temperature & humidity)
+
+#
 # Cellular Modem (A76XX)
 #
 CONFIG_CELLULAR_UART_TX_PIN=18
@@ -2606,6 +2619,25 @@ CONFIG_TEMP_SENSE_SPIKE_TRIM_COUNT=4
 # default:
 CONFIG_TEMP_SENSE_OFFSET_MV=107
 # end of Temp Sense (LM35 board temperature)
+
+#
+# I2C Device Library
+#
+# default:
+# CONFIG_I2CDEV_USE_LEGACY_DRIVER is not set
+# default:
+# CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS is not set
+# default:
+CONFIG_I2CDEV_DEFAULT_SDA_PIN=21
+# default:
+CONFIG_I2CDEV_DEFAULT_SCL_PIN=22
+# default:
+CONFIG_I2CDEV_MAX_DEVICES_PER_PORT=8
+# default:
+CONFIG_I2CDEV_TIMEOUT=1000
+# default:
+# CONFIG_I2CDEV_NOLOCK is not set
+# end of I2C Device Library
 
 #
 # esp-modem
