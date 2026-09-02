@@ -1,0 +1,3 @@
+dependencies:
+  idf: ">=4.1"
+  esp-idf-lib/aht: "^1.0.8"

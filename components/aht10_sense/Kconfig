@@ -1,0 +1,31 @@
+menu "AHT10 Sense (ambient temperature & humidity)"
+
+    config AHT10_SENSE_SDA_GPIO
+        int "I2C SDA GPIO"
+        default 21
+        help
+            GPIO wired to the AHT10's SDA pin.
+
+    config AHT10_SENSE_SCL_GPIO
+        int "I2C SCL GPIO"
+        default 22
+        help
+            GPIO wired to the AHT10's SCL pin.
+
+    config AHT10_SENSE_I2C_PORT
+        int "I2C port number"
+        default 0
+        range 0 1
+        help
+            ESP32 has two I2C controllers (0 and 1); nothing else in this
+            project uses I2C, so either works -- 0 is the conventional
+            default.
+
+    config AHT10_SENSE_I2C_ADDR_VCC
+        bool "Sensor's ADDR pin wired to VCC (address 0x39) instead of GND (0x38)"
+        default n
+        help
+            Most AHT10 breakout boards tie ADDR to GND (address 0x38, the
+            default here). Enable this only if ADDR is wired to VCC instead.
+
+endmenu
