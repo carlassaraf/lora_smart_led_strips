@@ -450,16 +450,23 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
     int temp_deci_c = temp_sense_read_deci_c();
 
     snprintf(buf, buf_size,
-             "Frame %u loaded, brightness %u%%, blink %ums, rotation %s%ums, mode: %s.\n"
-             "Power sense: %dmV, %dmA. Temp sense: %d.%uC. Luminaria: %s.\n"
-             "Frames stored: %u of %u. Firmware: %s.",
-             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
-             fm.rotate_reversed ? "reversed, " : "", (unsigned)fm.rotate_ms,
-             mode_label_verbose(&fm),
-             pwr_mv, pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
-             led_indicator_get_state() ? "on" : "off",
-             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
-             firmware_version());
+            "Escena %u cargada\n"
+            "Brillo %u%%\n"
+            "Blink %ums\n"
+            "Rotacion %s%ums\n"
+            "Modo: %s\n"
+            "Corriente: %dmA\n"
+            "Temperatura: %d.%uC\n"
+            "Luminaria: %s\n"
+            "Escenas guardadas: %u de %u\n"
+            "Firmware: %s",
+            (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
+            fm.rotate_reversed ? "invertida" : "", (unsigned)fm.rotate_ms,
+            mode_label_verbose(&fm),
+            pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
+            led_indicator_get_state() ? "on" : "off",
+            (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
+            firmware_version());
 }
 
 /**
