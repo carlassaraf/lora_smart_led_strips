@@ -447,7 +447,7 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
 
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
-    int temp_deci_c = temp_sense_read_deci_c();
+    int aux_ad_mv = temp_sense_read_mv();
 
     snprintf(buf, buf_size,
             "Escena %u cargada\n"
@@ -456,14 +456,14 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
             "Rotacion %s%ums\n"
             "Modo: %s\n"
             "Corriente: %dmA\n"
-            "Temperatura: %d.%uC\n"
+            "AD-AUX: %u\n"
             "Luminaria: %s\n"
             "Escenas guardadas: %u de %u\n"
             "Firmware: %s",
             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
             fm.rotate_reversed ? "invertida" : "", (unsigned)fm.rotate_ms,
             mode_label_verbose(&fm),
-            pwr_ma, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
+            pwr_ma, aux_ad_mv,
             led_indicator_get_state() ? "on" : "off",
             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
             firmware_version());

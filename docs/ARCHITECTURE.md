@@ -702,32 +702,58 @@ current stays within a voltage the ADC pin can safely see.
 ## 8. Component: `temp_sense`
 
 Single ADC1 reading (`TEMP_SENSE_ADC_CHANNEL`, default channel 3 = GPIO39,
-averaged over `TEMP_SENSE_OVERSAMPLE_COUNT` samples — see below) of an LM35
-board-temperature sensor, reported in the status report alongside
-`power_sense`'s figures. Unlike the ACS712, the LM35 needs no empirical
-zero-point calibration — it's a fixed 10mV per degree C from 0V at 0C
-(`TEMP_SENSE_MV_PER_C`) — so `temp_sense_calc_deci_c()` is a straight unit
-conversion, not a measured fit. Values are carried as deci-C (tenths of a
-degree, e.g. `253` for 25.3C) to keep one decimal place of resolution
-without floating point, the same integer-only approach `power_sense` uses
-for mV/mA.
+averaged/de-spiked — see below) of an LM35 board-temperature sensor,
+reported in the status report alongside `power_sense`'s figures. The LM35
+itself is a fixed 10mV per degree C from 0V at 0C (`TEMP_SENSE_MV_PER_C`) —
+so `temp_sense_calc_deci_c()` is a straight unit conversion, not a measured
+fit — but see `TEMP_SENSE_OFFSET_MV` below: the *ADC path* as a whole still
+needed one. Values are carried as deci-C (tenths of a degree, e.g. `253` for
+25.3C) to keep one decimal place of resolution without floating point, the
+same integer-only approach `power_sense` uses for mV/mA.
 
-**Attenuation and oversampling, unlike `power_sense`**: the LM35's whole
+**Attenuation and noise filtering, unlike `power_sense`**: the LM35's whole
 everyday-temperature output is a few hundred mV (400mV at 40C, topping out
 at 1500mV even at 150C) — much smaller than the ACS712's ~1.6V typical
 signal — so `temp_sense` uses `ADC_ATTEN_DB_6` (~150-1750mV characterized)
 rather than `power_sense`'s `ADC_ATTEN_DB_12` (~150-2450mV): the narrower
 range still comfortably covers the LM35's full span while giving the 12-bit
 ADC better resolution and characterization accuracy where readings actually
-fall. Separately, `temp_sense_read_mv()` averages
+fall. Separately, noise is fought in two layers: `read_one_mv()` averages
 `CONFIG_TEMP_SENSE_OVERSAMPLE_COUNT` (default 64) raw `adc_oneshot_read()`
-samples before converting — a single one-shot ESP32 ADC1 sample is noisy
+samples into one reading — a single one-shot ESP32 ADC1 sample is noisy
 enough on its own (worse near an actively-transmitting cellular modem) that
-a signal this small can swing by tens of degrees read to read without it.
-Attenuation and oversampling fix different things: attenuation is about the
-ADC's characterization curve, oversampling is about sample-to-sample noise;
-`power_sense`'s much larger signal has historically made both less visible
-there, though the same one-shot-read pattern is still in place.
+a signal this small can swing by tens of degrees read to read without it —
+and `temp_sense_read_mv()` then takes `CONFIG_TEMP_SENSE_SPIKE_SAMPLE_COUNT`
+(default 32) of those readings, sorts them, and averages all but the
+`CONFIG_TEMP_SENSE_SPIKE_TRIM_COUNT` (default 4, the config's max) lowest and
+highest — a trimmed mean, catching rarer/larger excursions (e.g. a modem TX
+burst landing mid-conversion) that could still bias a single oversampled
+reading if unlucky. Attenuation, oversampling, and the trimmed mean each fix
+a different thing: attenuation is about the ADC's characterization curve,
+oversampling about steady sample-to-sample noise, the trimmed mean about
+rare outlier readings that oversampling alone doesn't reliably catch;
+`power_sense`'s much larger signal has historically made all three less
+visible there, though the same one-shot-read pattern is still in place.
+
+**`TEMP_SENSE_OFFSET_MV`** (default 107): subtracted from the trimmed-mean
+result at the very end of `temp_sense_read_mv()`, so both `temp_sense_read_mv()`
+itself and everything built on it (`temp_sense_calc_deci_c()`,
+`temp_sense_read_deci_c()`) already reflect it. Despite the LM35 itself
+needing no zero-point calibration, the ADC measured a non-zero voltage with
+the input tied to GND — this cancels that measured floor out, the same role
+`power_sense`'s `POWER_SENSE_ZERO_MV` plays for the ACS712, just empirically
+sourced from the ADC path here rather than the sensor's own datasheet
+characteristic. Re-measure (input to GND, read the reported mV) if the board
+or wiring changes.
+
+**The compact SMS report and the verbose MQTT/`STA` report disagree on what
+to show**: `build_status_report()` (the compact SMS one) still computes and
+shows a temperature (`TEMP=<deci-C>` via `temp_sense_read_deci_c()`), but
+`build_status_report_verbose()` (the full-sentence MQTT/`STA` report) shows
+the raw `temp_sense_read_mv()` value directly, labeled `AD-AUX`, rather than
+a computed temperature — useful while the sensor's calibration (e.g.
+`TEMP_SENSE_OFFSET_MV` above) is still being dialed in against a known
+reference, without a degree-conversion step obscuring the underlying number.
 
 **Shares `power_sense`'s ADC1 unit handle** rather than creating its own:
 ESP-IDF's `adc_oneshot` driver exclusively claims a physical ADC unit on

@@ -40,4 +40,44 @@ menu "Temp Sense (LM35 board temperature)"
             further if readings are still noisy; 1 disables averaging
             entirely (matches the pre-oversampling behavior).
 
+    config TEMP_SENSE_SPIKE_SAMPLE_COUNT
+        int "Independent readings combined into each temperature report"
+        default 32
+        range 3 32
+        help
+            temp_sense_read_mv() takes this many independent readings (each
+            already an oversampled average -- see TEMP_SENSE_OVERSAMPLE_COUNT)
+            and combines them with a trimmed mean (see
+            TEMP_SENSE_SPIKE_TRIM_COUNT) instead of returning just one.
+            Oversampling smooths ordinary noise within a single reading; this
+            catches rarer, larger excursions -- e.g. a modem TX burst landing
+            mid-conversion -- that could still bias one averaged reading if
+            unlucky. Costs TEMP_SENSE_SPIKE_SAMPLE_COUNT *
+            TEMP_SENSE_OVERSAMPLE_COUNT ADC conversions total per call (still
+            well under a millisecond), fine since this is only read for a
+            status report, never in a hot loop.
+
+    config TEMP_SENSE_SPIKE_TRIM_COUNT
+        int "Highest/lowest readings discarded before averaging"
+        default 4
+        range 0 4
+        help
+            Of the TEMP_SENSE_SPIKE_SAMPLE_COUNT readings above, sorts them
+            and discards this many of the lowest and this many of the
+            highest before averaging what's left -- a plain trimmed mean,
+            so it adapts to however many outliers actually show up on a
+            given call instead of assuming a fixed number always will.
+            0 disables trimming (a plain mean of all
+            TEMP_SENSE_SPIKE_SAMPLE_COUNT readings); the code defensively
+            caps this so at least one reading always survives, however the
+            two values are set relative to each other.
+
+    config TEMP_SENSE_OFFSET_MV
+        int "Voltage in mV read when input is wired to GND"
+        default 107
+        help
+            This value is substracted right after averaging 
+            TEMP_SENSE_SPIKE_SAMPLE_COUNT and discarding 
+            TEMP_SENSE_SPIKE_TRIM_COUNT readings.
+
 endmenu
