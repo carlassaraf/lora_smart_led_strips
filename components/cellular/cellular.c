@@ -410,7 +410,7 @@ static void build_status_report(char *buf, size_t buf_size) {
     int temp_deci_c = temp_sense_read_deci_c();
 
     float aht_temp_c = 0, aht_hum_pct = 0;
-    aht10_sense_read(&aht_temp_c, &aht_hum_pct); // 0/0 on error, same "report 0" convention as power_sense/temp_sense
+    aht10_sense_read(&aht_temp_c, &aht_hum_pct);
 
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
@@ -455,6 +455,8 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
     int aux_ad_mv = temp_sense_read_mv();
+    float aht_temp_c = 0, aht_hum_pct = 0;
+    aht10_sense_read(&aht_temp_c, &aht_hum_pct);
 
     snprintf(buf, buf_size,
             "Escena %u cargada\n"
@@ -462,15 +464,18 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
             "Blink %ums\n"
             "Rotacion %s%ums\n"
             "Modo: %s\n"
-            "Corriente: %dmA\n"
+            "Corriente: %.2fA\n"
             "AD-AUX: %u\n"
+            "Temperatura: %.2fC\n"
+            "Humedad: %.2f%%\n"
             "Luminaria: %s\n"
             "Escenas guardadas: %u de %u\n"
             "Firmware: %s",
             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
             fm.rotate_reversed ? "invertida" : "", (unsigned)fm.rotate_ms,
             mode_label_verbose(&fm),
-            pwr_ma, aux_ad_mv,
+            pwr_ma / 1000.0f, aux_ad_mv,
+            aht_temp_c, aht_hum_pct,
             led_indicator_get_state() ? "on" : "off",
             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
             firmware_version());
