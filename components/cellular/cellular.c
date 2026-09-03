@@ -357,21 +357,6 @@ static void reset_modem(void) {
     vTaskDelay(pdMS_TO_TICKS(10000)); /* let modem firmware finish rebooting */
 }
 
-/**
- * @brief Compact mode name for the STA report -- distinguishes the
- *        background loop, ping-pong, strip-color-rotate, and fill mode, all
- *        four of which otherwise looked identical as "MANUAL" before
- *        frame_mngr_status_t exposed pingpong_enabled/stripcolor_enabled/
- *        fill_enabled.
- */
-static const char *mode_label(const frame_mngr_status_t *fm) {
-    if (fm->loop_enabled) return "LOOP";
-    if (fm->pingpong_enabled) return "PPG";
-    if (fm->stripcolor_enabled) return "SCR";
-    if (fm->fill_enabled) return "FIL";
-    return "MANUAL";
-}
-
 /** @brief Full-sentence equivalent of mode_label(), for the verbose MQTT report. */
 static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
     if (fm->loop_enabled) return "automatic loop";
@@ -426,18 +411,6 @@ static void build_status_report(char *buf, size_t buf_size) {
              aht_temp_c, aht_hum_pct,
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
              firmware_version());
-}
-
-/** @brief Plain-English name for an esp_modem network registration state code. */
-static const char *reg_state_description(int reg_state) {
-    switch (reg_state) {
-        case 0:  return "not registered, not searching";
-        case 1:  return "registered (home network)";
-        case 2:  return "searching for network";
-        case 3:  return "registration denied";
-        case 5:  return "registered (roaming)";
-        default: return "unknown";
-    }
 }
 
 /**
