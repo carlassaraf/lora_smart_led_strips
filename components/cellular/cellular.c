@@ -357,21 +357,6 @@ static void reset_modem(void) {
     vTaskDelay(pdMS_TO_TICKS(10000)); /* let modem firmware finish rebooting */
 }
 
-/**
- * @brief Compact mode name for the STA report -- distinguishes the
- *        background loop, ping-pong, strip-color-rotate, and fill mode, all
- *        four of which otherwise looked identical as "MANUAL" before
- *        frame_mngr_status_t exposed pingpong_enabled/stripcolor_enabled/
- *        fill_enabled.
- */
-static const char *mode_label(const frame_mngr_status_t *fm) {
-    if (fm->loop_enabled) return "LOOP";
-    if (fm->pingpong_enabled) return "PPG";
-    if (fm->stripcolor_enabled) return "SCR";
-    if (fm->fill_enabled) return "FIL";
-    return "MANUAL";
-}
-
 /** @brief Full-sentence equivalent of mode_label(), for the verbose MQTT report. */
 static const char *mode_label_verbose(const frame_mngr_status_t *fm) {
     if (fm->loop_enabled) return "automatic loop";
@@ -410,7 +395,7 @@ static void build_status_report(char *buf, size_t buf_size) {
     int temp_deci_c = temp_sense_read_deci_c();
 
     float aht_temp_c = 0, aht_hum_pct = 0;
-    aht10_sense_read(&aht_temp_c, &aht_hum_pct); // 0/0 on error, same "report 0" convention as power_sense/temp_sense
+    aht10_sense_read(&aht_temp_c, &aht_hum_pct);
 
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
@@ -428,18 +413,6 @@ static void build_status_report(char *buf, size_t buf_size) {
              firmware_version());
 }
 
-/** @brief Plain-English name for an esp_modem network registration state code. */
-static const char *reg_state_description(int reg_state) {
-    switch (reg_state) {
-        case 0:  return "not registered, not searching";
-        case 1:  return "registered (home network)";
-        case 2:  return "searching for network";
-        case 3:  return "registration denied";
-        case 5:  return "registered (roaming)";
-        default: return "unknown";
-    }
-}
-
 /**
  * @brief Full-sentence status report for the MQTT log topic (unlike
  *        build_status_report(), not constrained to fit in a 160-char SMS).
@@ -455,6 +428,8 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
     int pwr_mv = power_sense_read_mv();
     int pwr_ma = power_sense_calc_ma(pwr_mv);
     int aux_ad_mv = temp_sense_read_mv();
+    float aht_temp_c = 0, aht_hum_pct = 0;
+    aht10_sense_read(&aht_temp_c, &aht_hum_pct);
 
     snprintf(buf, buf_size,
             "Escena %u cargada\n"
@@ -462,15 +437,18 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
             "Blink %ums\n"
             "Rotacion %s%ums\n"
             "Modo: %s\n"
-            "Corriente: %dmA\n"
+            "Corriente: %.2fA\n"
             "AD-AUX: %u\n"
+            "Temperatura: %.2fC\n"
+            "Humedad: %.2f%%\n"
             "Luminaria: %s\n"
             "Escenas guardadas: %u de %u\n"
             "Firmware: %s",
             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
             fm.rotate_reversed ? "invertida" : "", (unsigned)fm.rotate_ms,
             mode_label_verbose(&fm),
-            pwr_ma, aux_ad_mv,
+            pwr_ma / 1000.0f, aux_ad_mv,
+            aht_temp_c, aht_hum_pct,
             led_indicator_get_state() ? "on" : "off",
             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
             firmware_version());
