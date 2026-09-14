@@ -2584,6 +2584,13 @@ CONFIG_LED_INDICATOR_BOOT_DELAY_MS=5000
 # end of LED Indicator
 
 #
+# Luminaria/RGB Enable Input
+#
+# default:
+CONFIG_LUMINARIA_INPUT_GPIO=4
+# end of Luminaria/RGB Enable Input
+
+#
 # Power Sense (12V rail via current sensor)
 #
 CONFIG_POWER_SENSE_ADC_CHANNEL=0

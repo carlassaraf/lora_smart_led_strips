@@ -51,6 +51,7 @@ Al ser un broker público sin autenticación, cualquiera que conozca el nombre d
 | `SCR` | Activa/desactiva el modo "colores rotativos" (cada una de las 3 salidas muestra un color sólido distinto, y van rotando entre salidas) | `0` = desactivar, `1` = activar | MQTT y SMS |
 | `SCL` | Los tres colores del modo "colores rotativos" | Tres colores en hexadecimal, uno tras otro sin separadores (18 caracteres en total), ej. `FF000000FF000000FF` = rojo, verde, azul | MQTT y SMS |
 | `FIL` | Activa/desactiva el modo "relleno" (los píxeles se van encendiendo de a uno hasta llenar la tira, y después vuelve a empezar) | `0` = desactivar, `1` = activar | MQTT y SMS |
+| `OVR` | Fuerza el encendido de las tiras RGB y la luminaria, sin importar la entrada física de habilitación (ver nota abajo) | `0` = respetar la entrada física (normal), `1` = forzar habilitado | MQTT y SMS |
 
 Cualquier comando con un valor fuera de rango, mal escrito, o que no exista, es rechazado (no produce ningún cambio).
 
@@ -79,6 +80,17 @@ Sirve para dejar el dispositivo únicamente accesible por SMS (por ejemplo, por 
 - **`NET0`** (desactivar) se envía por **MQTT**, mientras el dispositivo está conectado — corta la conexión a internet inmediatamente y deja de reintentar. El dispositivo confirma por SMS con "MQTT disabled via NET0. Device now running SMS-only. Text NET1 to reconnect."
 - **`NET1`** (activar) se envía por **SMS**, ya que una vez desactivada la conexión no hay otra forma de llegar al dispositivo — se aplica en unos pocos segundos.
 - Esta configuración **no se guarda**: si el dispositivo se reinicia o se corta la energía, vuelve a conectarse a internet automáticamente.
+
+### Sobre el comando `OVR` y la entrada de habilitación física
+
+El dispositivo tiene una entrada física (un pin) que determina si las tiras RGB y la luminaria pueden encenderse, independientemente de qué frame/brillo/modo esté configurado:
+
+- Cuando esa entrada está **activa** (puenteada a masa), las tiras RGB y la luminaria funcionan con total normalidad, según los comandos que se hayan enviado.
+- Cuando está **inactiva** (abierta, sin puentear — el estado por defecto si no se cableó nada), las tiras RGB y la luminaria permanecen **apagadas**, sin importar qué esté configurado. El resto del dispositivo (conexión, comandos, modo automático) sigue funcionando con total normalidad por dentro — solo se suprime la salida de luz, y se retoma exactamente donde estaba apenas la entrada vuelve a activarse.
+
+`OVR1` fuerza el encendido de ambas salidas sin importar el estado de esa entrada física (por ejemplo, para pruebas de banco o instalaciones donde esa entrada no está cableada). `OVR0` vuelve al comportamiento normal (respeta la entrada física nuevamente). Esta configuración **no se guarda**: si el dispositivo se reinicia o se corta la energía, vuelve a respetar la entrada física (sin forzar el encendido).
+
+El reporte de estado (`STA`) incluye si las tiras/luminaria están actualmente habilitadas y si el override está activo.
 
 ## Notificaciones automáticas
 
@@ -116,3 +128,4 @@ Esto permite monitorear el estado de conectividad sin necesidad de estar revisan
 15. **Restaurar escenario anterior**: con el modo automático corriendo, enviar `FRM5` (o `PPG1`/`FIL1`) y luego `BRI30`/`ROT200` para modificarlo. Enviar `CLR` y verificar que vuelva exactamente al estado de antes del `FRM5`/`PPG1`/`FIL1` (no al estado justo antes del `BRI30`/`ROT200`). Enviar `CLR` de nuevo y verificar que se rechace (no hay nada guardado).
 16. **Modo relleno**: enviar `FIL1` y verificar que los píxeles se enciendan de a uno hasta llenar toda la tira, y que luego vuelva a apagarse todo y arranque de nuevo. Probar `ROT100` (más rápido) y `ROT1000` (más lento) -- sin enviar `ROT`, el ritmo por defecto es 200ms. Probar `PPCFF0000` (píxeles rojos). Enviar `INV` a mitad de un ciclo y verificar que el relleno salte a rellenarse desde el otro extremo. Enviar `FIL0` y verificar que vuelva a mostrarse lo que había antes. Enviar `AUT` y verificar que el modo relleno se desactive y retome el modo automático.
 17. **Modos mutuamente excluyentes**: con `PPG1` activo, enviar `FIL1` y verificar que el ping-pong se detenga y arranque el relleno (no ambos a la vez). Repetir en el otro sentido (`FIL1` y luego `PPG1`), y también con `SCR1`.
+18. **Entrada de habilitación y `OVR`**: con la entrada física desconectada/inactiva, verificar que las tiras RGB y la luminaria permanezcan apagadas sin importar el frame/brillo configurado. Enviar `OVR1` y verificar que se enciendan igual. Enviar `OVR0` con la entrada todavía inactiva y verificar que se vuelvan a apagar. Puentear la entrada a masa (activarla) y verificar que las salidas funcionen con normalidad sin necesidad de `OVR1`. Confirmar con `STA` que el reporte refleja correctamente el estado habilitado/deshabilitado y el override en cada paso.

@@ -1,0 +1,22 @@
+menu "Luminaria/RGB Enable Input"
+
+    config LUMINARIA_INPUT_GPIO
+        int "GPIO used as active-low input enabling the RGB strips and luminaria"
+        range 0 39
+        default 4
+        help
+          Internal pull-up, active-low: grounding this pin lets the RGB
+          strips (rgb_strip/frame_mngr) and the status LED/"luminaria"
+          (CONFIG_LED_INDICATOR_GPIO) run exactly as otherwise commanded.
+          Left open (pulled high), both are forced off regardless of
+          whatever frame/brightness/"OUT" state is in effect, until either
+          the pin goes low again or the "OVR1" command overrides it (see
+          luminaria_input.h).
+
+          CAUTION: GPIO0/2/5/12/15 are ESP32 boot-mode strapping pins --
+          an external pull-up/pull-down on one of these can interfere with
+          the strapping state sampled on the next reset. Confirm GPIO4 (the
+          default) or whichever pin is chosen isn't one of those on this
+          hardware revision.
+
+endmenu

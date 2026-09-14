@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "frame_mngr.h"
 #include "rgb_strip.h"
+#include "luminaria_input.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -899,6 +900,12 @@ static void report_strip_result(esp_err_t err) {
 static void render_tick(void) {
   int64_t t = now_us();
 
+  // Gate for the actual pixel push at the bottom of this function -- everything
+  // above it (loop/blink/rotation/ping-pong/fill/indicator phase, frame
+  // selection) keeps advancing regardless, so lifting the gate again reveals
+  // whatever would otherwise already be showing. See luminaria_input.h.
+  bool strips_enabled = luminaria_input_enabled();
+
   // Give up waiting after DISCONNECTED_FALLBACK_MS: start looping from
   // CONNECT_FIRST_FRAME anyway, even though still not actually reconnected.
   if (s_link_lost_indicator &&
@@ -1009,6 +1016,11 @@ static void render_tick(void) {
       fill_solid(s_stripcolor_buf[i], r, g, b);
       channels[i] = s_stripcolor_buf[i];
     }
+    if (!strips_enabled) {
+      for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
+        memset(s_stripcolor_buf[i], 0, sizeof(s_stripcolor_buf[i]));
+      }
+    }
     report_strip_result(rgb_strip_show_channels(channels, RGB_STRIP_BYTES_PER_STRIP));
     return;
   } else if (s_pingpong_enabled) {
@@ -1027,5 +1039,8 @@ static void render_tick(void) {
     }
   }
 
+  if (!strips_enabled) {
+    memset(s_render_buf, 0, sizeof(s_render_buf));
+  }
   report_strip_result(rgb_strip_show(s_render_buf, sizeof(s_render_buf)));
 }

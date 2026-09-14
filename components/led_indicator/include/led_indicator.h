@@ -6,6 +6,11 @@
  *        and can otherwise be toggled remotely via the "OUT" command (MQTT
  *        and SMS, see cellular.c's dispatch).
  *
+ * @note Whatever "OUT"/the boot timer commands is also gated by
+ *       luminaria_input_enabled() -- the GPIO only actually goes high while
+ *       that gate is open, even though led_indicator_get_state() keeps
+ *       reporting the *commanded* state regardless. See luminaria_input.h.
+ *
  * @note The GPIO is also forced low as early as possible during boot -- well
  *       before led_indicator_init() below ever runs -- by a 2nd-stage
  *       bootloader hook (bootloader_components/led_gpio_hook/hooks.c), so it
