@@ -51,6 +51,7 @@
 #include "temp_sense.h"
 #include "aht10_sense.h"
 #include "led_indicator.h"
+#include "luminaria_input.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
@@ -400,6 +401,7 @@ static void build_status_report(char *buf, size_t buf_size) {
     snprintf(buf, buf_size,
              "FRM=%u BRI=%u%% BLK=%u ROT=%s%u MODE=%s\n"
              "PWR=%dmV/%.2fA TEMP=%d.%uC Luminaria=%s\n"
+             "EN=%s OVR=%s\n"
              "TEMP=%.1fC\n"
              "HUM=%.1f%%\n"
              "FRAMES=%u/%u VER=%s",
@@ -408,6 +410,7 @@ static void build_status_report(char *buf, size_t buf_size) {
              fm.loop_enabled ? "LOOP" : "MANUAL",
              pwr_mv, pwr_ma / 1000.0f, temp_deci_c / 10, (unsigned)(temp_deci_c % 10),
              led_indicator_get_state() ? "ON" : "OFF",
+             luminaria_input_enabled() ? "ON" : "OFF", luminaria_input_override() ? "ON" : "OFF",
              aht_temp_c, aht_hum_pct,
              (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
              firmware_version());
@@ -442,6 +445,7 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
             "Temperatura: %.2fC\n"
             "Humedad: %.2f%%\n"
             "Luminaria: %s\n"
+            "Tiras/Luminaria habilitadas: %s (anulacion: %s)\n"
             "Escenas guardadas: %u de %u\n"
             "Firmware: %s",
             (unsigned)fm.frame_num, (unsigned)fm.brightness, (unsigned)fm.blink_ms,
@@ -450,6 +454,7 @@ static void build_status_report_verbose(char *buf, size_t buf_size) {
             pwr_ma / 1000.0f, aux_ad_mv,
             aht_temp_c, aht_hum_pct,
             led_indicator_get_state() ? "on" : "off",
+            luminaria_input_enabled() ? "on" : "off", luminaria_input_override() ? "on" : "off",
             (unsigned)frame_partition_frame_count(), (unsigned)frame_partition_capacity(),
             firmware_version());
 }
@@ -783,16 +788,20 @@ static void handle_sms_command(const char *sender, const char *body) {
     }
     const char *payload = start + 3;
 
-    /* "NET" toggles the data connection itself (see cellular_set_data_enabled())
-     * and "OUT" toggles the status LED (see led_indicator_handle_cmd()) --
-     * neither is a frame_mngr command, so both are special-cased here the
-     * same way main.c special-cases them for the MQTT path. Re-enabling NET
-     * ("NET1") after a deliberate lockdown can only ever arrive over SMS. */
+    /* "NET" toggles the data connection itself (see cellular_set_data_enabled()),
+     * "OUT" toggles the status LED (see led_indicator_handle_cmd()), and "OVR"
+     * overrides the luminaria_input enable gate (see luminaria_input_handle_cmd())
+     * -- none of these is a frame_mngr command, so all three are special-cased
+     * here the same way main.c special-cases them for the MQTT path.
+     * Re-enabling NET ("NET1") after a deliberate lockdown can only ever
+     * arrive over SMS. */
     bool ok;
     if (strcmp(cmd, "NET") == 0) {
         ok = cellular_handle_net_cmd(payload);
     } else if (strcmp(cmd, "OUT") == 0) {
         ok = led_indicator_handle_cmd(payload);
+    } else if (strcmp(cmd, "OVR") == 0) {
+        ok = luminaria_input_handle_cmd(payload);
     } else {
         ok = frame_mngr_cmd_dispatch(cmd, payload);
     }
@@ -820,7 +829,7 @@ static void handle_one_sms(int index, const char *sender, const char *body) {
     if (!is_trusted_sender(sender)) {
         ESP_LOGW(TAG, "Ignoring SMS from untrusted sender %s", sender);
     } else if (body_matches_trigger(body)) {
-        char report[200]; // grown from the 160-char-SMS-sized 161 to fit the AHT-TEMP=/AHT-HUM= lines added by build_status_report()
+        char report[220]; // grown from the 160-char-SMS-sized 161 to fit the AHT-TEMP=/AHT-HUM= lines, and now the EN=/OVR= line, added by build_status_report()
         build_status_report(report, sizeof(report));
         ESP_LOGI(TAG, "Replying to %s SMS from %s", CONFIG_CELLULAR_SMS_TRIGGER, sender);
         send_sms_ts(sender, report);

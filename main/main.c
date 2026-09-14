@@ -12,6 +12,7 @@
 #include "temp_sense.h"
 #include "aht10_sense.h"
 #include "led_indicator.h"
+#include "luminaria_input.h"
 
 static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
 static void on_frame_mngr_error(const char *message);
@@ -28,6 +29,7 @@ void app_main(void)
     .password   = CONFIG_CELLULAR_MQTT_PASSWORD,
   };
   cellular_init(&config);
+  luminaria_input_init(); // before frame_mngr/led_indicator, both gate their output on it
   frame_mngr_init();
   frame_mngr_set_error_callback(on_frame_mngr_error);
   power_sense_init();
@@ -67,6 +69,7 @@ static const char *cmd_description(const char *cmd)
   if (strcmp(cmd, "PPC") == 0) return "set ping-pong ball color";
   if (strcmp(cmd, "PPK") == 0) return "set ping-pong background color";
   if (strcmp(cmd, "OUT") == 0) return "set LED output state";
+  if (strcmp(cmd, "OVR") == 0) return "override enable-input gate";
   if (strcmp(cmd, "SCR") == 0) return "enable/disable strip-color-rotate mode";
   if (strcmp(cmd, "SCL") == 0) return "set strip colors";
   if (strcmp(cmd, "FIL") == 0) return "enable/disable fill mode";
@@ -126,6 +129,12 @@ static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void
         if (!led_indicator_handle_cmd(payload)) {
           char err_msg[64];
           snprintf(err_msg, sizeof(err_msg), "Rejected OUT payload '%s' (must be 0 or 1)", payload[0] ? payload : "(null)");
+          cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, err_msg, 0, false);
+        }
+      } else if (strcmp(cmd, "OVR") == 0) {
+        if (!luminaria_input_handle_cmd(payload)) {
+          char err_msg[64];
+          snprintf(err_msg, sizeof(err_msg), "Rejected OVR payload '%s' (must be 0 or 1)", payload[0] ? payload : "(null)");
           cellular_mqtt_publish(CONFIG_CELLULAR_MQTT_PUB_TOPIC, err_msg, 0, false);
         }
       } else {
