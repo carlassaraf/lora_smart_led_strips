@@ -22,18 +22,22 @@ test guide). Everything else under `docs/` is vendor reference material
 | `frame_partition` | Flash-backed frame storage: read/write fixed-size frames from a dedicated partition, with the provisioned frame count persisted in NVS. |
 | `power_sense` | Reads a 12V-rail current sensor over ADC, reports present/absent. |
 | `temp_sense` | Reads an LM35 board-temperature sensor over ADC, reports degrees C. |
-| `led_indicator` | Single-GPIO status LED: on by itself shortly after boot, toggleable via `OUT` (§3.9). |
-| `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular`/`led_indicator` calls, forwards `frame_mngr` error reports back over MQTT. |
+| `luminaria_input` | Active-low enable input (default GPIO4, internal pull-up) gating whether the RGB strips and the status LED/"luminaria" are actually allowed to light up; overridable via `OVR` (§3.11). |
+| `led_indicator` | Single-GPIO status LED: on by itself shortly after boot, toggleable via `OUT` (§3.9), gated by `luminaria_input` (§3.11). |
+| `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular`/`led_indicator`/`luminaria_input` calls, forwards `frame_mngr` error reports back over MQTT. |
 
 ## 2. Boot sequence (`main/main.c`)
 
 ```c
 cellular_init(&config);                        // starts supervisor_task, SNTP
+luminaria_input_init();                        // before frame_mngr/led_indicator -- both gate output on it, see §3.11
 frame_mngr_init();                             // starts frame_mngr_task
 frame_mngr_set_error_callback(on_frame_mngr_error);
 power_sense_init();
 temp_sense_init(power_sense_get_adc_handle());  // shares power_sense's ADC1 unit -- see §8
+aht10_sense_init();
 esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
+led_indicator_init();
 ```
 
 `frame_mngr_task` starts already showing something sensible: the
@@ -123,8 +127,9 @@ or `sta` will not match anything and fall through to rejection. Contrast
 with SMS (§3.6), which explicitly uppercases before dispatch, since that
 input is typically hand-typed.
 
-`main.c`'s `on_cellular_event()` special-cases `STA` (status report) and
-`NET` (data-connection toggle, §3.8) itself; everything else is forwarded to
+`main.c`'s `on_cellular_event()` special-cases `STA` (status report), `NET`
+(data-connection toggle, §3.8), `OUT` (LED indicator toggle, §3.9), and `OVR`
+(enable-input override, §3.11) itself; everything else is forwarded to
 `frame_mngr_cmd_dispatch()`. That function is the actual security boundary:
 
 - **`CON`/`DIS` are internal-only** — these are how `cellular` itself tells
@@ -161,8 +166,9 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
   compact status
   report (`build_status_report()` — frame/brightness/blink/rotation/mode
   (`LOOP`/`PPG`/`SCR`/`FIL`/`MANUAL` -- see `mode_label()`), link status, signal,
-  12V-rail power sense, LED indicator state, data-connection (`NET`) state,
-  frame counts; kept under 160 chars, a single SMS segment, which is
+  12V-rail power sense, LED indicator state, RGB/luminaria enable-gate and
+  override state (§3.11), data-connection (`NET`) state, frame counts; kept
+  under 160 chars, a single SMS segment, which is
   deliberately why it does *not* include the ping-pong/strip-color-rotate
   colors themselves -- just which of those modes is active. Those colors are
   only in the full-sentence MQTT report (`build_status_report_verbose()`,
@@ -171,8 +177,9 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 - **Commands**: anything else is parsed with the *same* 3-char grammar as
   MQTT (case-insensitive, since SMS is typically hand-typed) and routed
   through `frame_mngr_cmd_dispatch()` / the `NET` handler / the `OUT`
-  handler (§3.9) — identical validation and internal-only rejection either
-  way, so SMS can't do anything MQTT couldn't. Replies are a terse
+  handler (§3.9) / the `OVR` handler (§3.11) — identical validation and
+  internal-only rejection either way, so SMS can't do anything MQTT
+  couldn't. Replies are a terse
   `OK <CMD> <value>` or
   `ERR <CMD> <value>`, not a full report, to stay cheap to send when signal
   is marginal.
@@ -379,8 +386,15 @@ driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
   out of that table too.
 - Not persisted — always restarts from the boot-delay behavior above on
   every reset/power cycle.
-- Current state is included in both `STA` reports (§3.6, §3.10) as
-  `LED=ON`/`OFF` (compact) or "LED indicator: on/off" (verbose).
+- Current (commanded) state is included in both `STA` reports (§3.6, §3.10)
+  as `Luminaria=ON`/`OFF` (compact) or "Luminaria: on/off" (verbose).
+- **Also gated by `luminaria_input` (§3.11)**: what actually reaches the
+  GPIO is `s_state && luminaria_input_enabled()`, re-applied on a 100ms timer
+  of its own (`apply_output()`/`on_gate_timer()`) so a physical input change
+  or an `OVR` command takes effect without needing a fresh `OUT`.
+  `led_indicator_get_state()` (and therefore the `Luminaria=`/`Luminaria:`
+  `STA` field above) keeps reporting the *commanded* state regardless of the
+  gate — the gate's own state is reported separately, see §3.11.
 - **Forced low before `led_indicator_init()` even runs**: a 2nd-stage
   bootloader hook (`bootloader_components/led_gpio_hook/hooks.c`,
   `bootloader_before_init()`) drives the GPIO low at the earliest point
@@ -463,6 +477,63 @@ The timestamp always reflects *when the message was built*, not whenever
 it's actually delivered/read — both `cellular_mqtt_publish()` and the SMS
 send wrapper (`send_sms_ts()`) compute it synchronously at the point of
 sending.
+
+### 3.11 RGB/luminaria enable-input gate & override (`OVR`)
+
+A new component, `luminaria_input`, structured the same read-on-demand way
+as `power_sense`/`temp_sense` (its own `luminaria_input_init()`/`Kconfig`/
+`CONFIG_LUMINARIA_INPUT_GPIO`, default GPIO4): an active-low input with an
+internal pull-up that gates whether the RGB strips (`frame_mngr`, §4) and
+the status LED/"luminaria" (`led_indicator`, §3.9) are actually allowed to
+light up, layered *underneath* everything else that already controls
+them — frame/brightness/blink/rotation state, ping-pong/fill/strip-color-rotate
+mode, `OUT`'s commanded on/off.
+
+- `luminaria_input_active()` reads the pin directly: `0` ("active", the wire
+  pulled low) means the gate is open and both outputs run exactly as
+  otherwise commanded; left open (pulled high, the default with nothing
+  wired) means the gate is closed and both are forced off regardless of
+  whatever is otherwise commanded, until either the pin goes low again or
+  `OVR` forces it.
+- `OVR0`/`OVR1`, via MQTT or SMS, backed by `luminaria_input_handle_cmd()`:
+  `OVR1` forces the gate open regardless of the physical input; `OVR0`
+  returns to following it. Validated the same way `NET`/`OUT` are (exact
+  `"0"`/`"1"` payload, rejection reported over the MQTT log topic or via the
+  SMS `ERR` ack) — not routed through `frame_mngr_cmd_dispatch()` since it
+  isn't a `frame_mngr` concern, same reasoning that keeps `NET`/`OUT` out of
+  that table too. Not persisted — always restarts following the physical
+  input (no override) on every reset/power cycle.
+  `luminaria_input_enabled()` (`luminaria_input_active()` OR the override
+  flag) is the one function anything gating actual output should call.
+- **Where the gate is actually applied — two different mechanisms, since
+  the two outputs have no shared render loop to piggyback on**:
+  - `frame_mngr`'s `render_tick()` (§4.3): everything *above* the final
+    pixel push — loop/blink/rotation/ping-pong/fill/indicator-phase
+    advancement, frame selection — keeps running regardless of the gate;
+    only the pixel buffer actually handed to `rgb_strip_show()`/
+    `rgb_strip_show_channels()` is zeroed when the gate is closed. Same
+    "render-time substitution, nothing underneath is disturbed" pattern as
+    the disconnected-indicator overlay (§4.1) and ping-pong (§4.1.1) — lifting
+    the gate again reveals whatever would already be showing.
+  - `led_indicator` (§3.9): has no existing per-tick loop of its own to
+    piggyback a gate re-check on, so it gained one purely for this — a
+    100ms timer (`on_gate_timer()`) that re-applies `s_state &&
+    luminaria_input_enabled()` to the GPIO. Without it, a physical input
+    change or an `OVR` command (neither of which touches `s_state`) would
+    sit un-applied until the next unrelated `OUT` command happened to come
+    in.
+- **Reported in both `STA` reports** (§3.6, §3.10) as `EN=ON`/`OFF` +
+  `OVR=ON`/`OFF` (compact, next to the existing `Luminaria=` field) or
+  "Tiras/Luminaria habilitadas: on/off (anulacion: on/off)" (verbose, next
+  to "Luminaria:") —
+  `EN` is the actual gate state (`luminaria_input_enabled()`: physical input
+  OR override), not either individual output's own commanded on/off, which
+  is what the pre-existing `Luminaria=`/`Luminaria:` field already covers
+  (§3.9).
+- **GPIO4 default is deliberately not a boot-strapping pin** (unlike
+  `LED_INDICATOR_GPIO`'s GPIO0 default, §10) — still confirm against the
+  actual hardware revision before relying on it, same caution as any GPIO
+  choice on this chip (the `Kconfig` help text lists which pins to avoid).
 
 ## 4. Component: `frame_mngr`
 
@@ -651,6 +722,12 @@ failure is reported (§3.5's error callback) once at onset of a run of
 failures, not on every single 100ms tick, to avoid flooding the MQTT log
 topic during a persistent fault.
 
+`luminaria_input_enabled()` (§3.11) is read once per tick and applied last:
+if the gate is closed, whichever buffer(s) were just composed are zeroed
+right before the push, regardless of which branch above produced them —
+every timer/phase advance above still ran normally, only the actual light
+output is suppressed.
+
 ## 5. Component: `rgb_strip`
 
 Thin driver: one RMT TX channel + WS2812-style byte encoder per configured
@@ -784,6 +861,7 @@ calling `adc_oneshot_new_unit()` again.
 | `STA` | none | ✓ | ✓ (exact word) | `cellular` (status report) |
 | `NET` | `0`/`1` | ✓ (real-time for `0`) | ✓ (real-time for `1`) | `cellular` (§3.8) |
 | `OUT` | `0`/`1` | ✓ | ✓ | `led_indicator` (§3.9) |
+| `OVR` | `0`/`1` | ✓ | ✓ | `luminaria_input` (§3.11) |
 | `CON`/`DIS` | none | rejected | rejected | internal only, `cellular` → `frame_mngr` |
 
 Command letters are **case-sensitive over MQTT** (must be exact uppercase,
@@ -888,7 +966,8 @@ and each component's own `Kconfig`. Notable ones not already covered above:
 `CELLULAR_UART_TX_PIN`/`RX_PIN` (default 18/19), `CELLULAR_UART_BAUD`
 (115200), `CELLULAR_CONNECT_TIMEOUT_MS` (60000),
 `CELLULAR_SUBSCRIBE_TIMEOUT_MS` (15000), `CELLULAR_DISABLE_DATA_CONNECTION`
-(compile-time SMS-only test mode, distinct from the runtime `NET` toggle).
+(compile-time SMS-only test mode, distinct from the runtime `NET` toggle),
+`LUMINARIA_INPUT_GPIO` (default GPIO4, §3.11).
 See each `Kconfig` file directly for the full, current list with defaults —
 this document intentionally doesn't duplicate every field, only the ones
 load-bearing for understanding the design.
