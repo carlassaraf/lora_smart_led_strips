@@ -23,7 +23,7 @@ test guide). Everything else under `docs/` is vendor reference material
 | `power_sense` | Reads a 12V-rail current sensor over ADC, reports present/absent. |
 | `temp_sense` | Reads an LM35 board-temperature sensor over ADC, reports degrees C. |
 | `luminaria_input` | Active-low enable input (default GPIO4, internal pull-up) gating whether the RGB strips and the status LED/"luminaria" are actually allowed to light up; overridable via `OVR` (§3.11). |
-| `led_indicator` | Single-GPIO status LED: on by itself shortly after boot, toggleable via `OUT` (§3.9), gated by `luminaria_input` (§3.11). |
+| `led_indicator` | Single-GPIO status LED: turns on `CONFIG_LED_INDICATOR_ON_DELAY_MS` after the luminaria input activates, toggleable via `OUT` (§3.9), gated by `luminaria_input` (§3.11). |
 | `main` | Wires everything together: builds `cellular_config_t` from Kconfig, registers the `CELLULAR_EVENT` handler, translates MQTT commands into `frame_mngr`/`cellular`/`led_indicator`/`luminaria_input` calls, forwards `frame_mngr` error reports back over MQTT. |
 
 ## 2. Boot sequence (`main/main.c`)
@@ -377,21 +377,26 @@ hit and fixed during development.
 `led_indicator_init()`/`Kconfig`/`CONFIG_LED_INDICATOR_GPIO`). A single GPIO
 driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
 
-- Turns on by itself `CONFIG_LED_INDICATOR_BOOT_DELAY_MS` (default 5s) after
-  boot, independent of connectivity — a plain "device is alive" signal.
+- Commanded on by default; it actually lights up
+  `CONFIG_LED_INDICATOR_ON_DELAY_MS` (default 5s) after the `luminaria_input`
+  gate opens (see below), independent of connectivity.
 - `OUT0`/`OUT1` toggle it manually at any time. Validated the same way `NET`
   is (exact `"0"`/`"1"` payload, rejection reported over the MQTT log topic
   or via the SMS `ERR` ack) — not routed through `frame_mngr_cmd_dispatch()`
   since it isn't a `frame_mngr` concern, the same reasoning that keeps `NET`
   out of that table too.
-- Not persisted — always restarts from the boot-delay behavior above on
-  every reset/power cycle.
+- Not persisted — the commanded state goes back to on after every
+  reset/power cycle.
 - Current (commanded) state is included in both `STA` reports (§3.6, §3.10)
   as `Luminaria=ON`/`OFF` (compact) or "Luminaria: on/off" (verbose).
 - **Also gated by `luminaria_input` (§3.11)**: what actually reaches the
   GPIO is `s_state && luminaria_input_enabled()`, re-applied on a 100ms timer
   of its own (`apply_output()`/`on_gate_timer()`) so a physical input change
   or an `OVR` command takes effect without needing a fresh `OUT`.
+  Unlike the RGB strips, which follow the gate immediately, the indicator
+  only turns on `CONFIG_LED_INDICATOR_ON_DELAY_MS` after the gate opens
+  (`update_gate_delay()`). It turns off as soon as the gate closes, and the
+  delay restarts the next time it opens.
   `led_indicator_get_state()` (and therefore the `Luminaria=`/`Luminaria:`
   `STA` field above) keeps reporting the *commanded* state regardless of the
   gate — the gate's own state is reported separately, see §3.11.
@@ -408,7 +413,7 @@ driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
   (`led_indicator.h`) is the single source of truth both sides reference,
   with a `_Static_assert` in `led_indicator.c` catching drift between them.
   `led_indicator_init()` takes over normally afterwards — full
-  `gpio_config()`, boot-delay timer, `OUT` command, etc. — this hook only
+  `gpio_config()`, gate-recheck timer, `OUT` command, etc. — this hook only
   owns the pin for that initial sliver of boot time.
 
 ### 3.10 MQTT log topic, device ID & timestamps
@@ -917,7 +922,7 @@ dispatch, since it's normally hand-typed) — see §3.5/§3.6.
 - **`LED_INDICATOR_GPIO` defaults to GPIO0**, an ESP32 boot-mode strapping
   pin (§3.9). Kept as-is to match current hardware wiring rather than
   silently reassigned, but it means the indicator (on by default ~5s after
-  every boot) is now actively driving a pin that must stay high/floating for
+  the luminaria input activates) is now actively driving a pin that must stay high/floating for
   a normal boot — confirm this is the intended pin before relying on it, or
   move the LED to a non-strapping GPIO if the wiring allows.
 - **Public, unauthenticated MQTT broker** (`broker.hivemq.com` by default,

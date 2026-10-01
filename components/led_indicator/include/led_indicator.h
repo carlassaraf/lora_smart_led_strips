@@ -1,15 +1,16 @@
 /**
  * @file led_indicator.h
- * @brief Single-GPIO status LED: on CONFIG_LED_INDICATOR_GPIO, turns on by
- *        itself CONFIG_LED_INDICATOR_BOOT_DELAY_MS after boot (a visible
- *        "device is alive" signal independent of cellular/MQTT connectivity),
- *        and can otherwise be toggled remotely via the "OUT" command (MQTT
- *        and SMS, see cellular.c's dispatch).
+ * @brief Single-GPIO status LED/"luminaria" on CONFIG_LED_INDICATOR_GPIO:
+ *        commanded on by default, and can be toggled remotely via the "OUT"
+ *        command (MQTT and SMS, see cellular.c's dispatch).
  *
- * @note Whatever "OUT"/the boot timer commands is also gated by
+ * @note Whatever "OUT" commands is also gated by
  *       luminaria_input_enabled() -- the GPIO only actually goes high while
  *       that gate is open, even though led_indicator_get_state() keeps
  *       reporting the *commanded* state regardless. See luminaria_input.h.
+ *       The RGB strips follow that gate immediately, but the indicator only
+ *       turns on CONFIG_LED_INDICATOR_ON_DELAY_MS after the gate opens; it
+ *       turns off as soon as the gate closes.
  *
  * @note The GPIO is also forced low as early as possible during boot -- well
  *       before led_indicator_init() below ever runs -- by a 2nd-stage
@@ -37,8 +38,9 @@ extern "C" {
 #define LED_INDICATOR_GPIO_BOOT_HOOK_NUM 33
 
 /**
- * @brief Configures CONFIG_LED_INDICATOR_GPIO as an output (initially off)
- *        and arms the boot-delay timer. Call once at startup.
+ * @brief Configures CONFIG_LED_INDICATOR_GPIO as an output (initially off
+ *        until the gate's on-delay elapses) and starts the gate-recheck
+ *        timer. Call once at startup.
  */
 void led_indicator_init(void);
 

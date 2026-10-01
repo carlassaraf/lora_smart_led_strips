@@ -15,11 +15,13 @@ menu "LED Indicator"
           intentional before relying on it, or move the LED to a
           non-strapping GPIO if possible.
 
-    config LED_INDICATOR_BOOT_DELAY_MS
-        int "Milliseconds after boot before the indicator turns on by itself"
+    config LED_INDICATOR_ON_DELAY_MS
+        int "Milliseconds after the luminaria input activates before the indicator turns on"
         default 5000
         help
-          Gives a visible "device is alive" signal shortly after power-up,
-          independent of cellular/MQTT connectivity.
+          Delay between the luminaria gate opening (LUMINARIA_INPUT_GPIO
+          active, or OVR1) and the indicator turning on: the RGB strips turn
+          on immediately, the indicator this long after. Both turn off
+          together as soon as the gate closes.
 
 endmenu
