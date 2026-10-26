@@ -4,7 +4,7 @@
  *        low as early as possible during boot -- before FreeRTOS/app_main()
  *        (and therefore led_indicator_init(), see led_indicator.c) even
  *        start -- so the pin never floats/glows during that gap. Ordinary
- *        app-level control (full gpio_config(), boot-delay timer, "OUT"
+ *        app-level control (full gpio_config(), gate-recheck timer, "OUT"
  *        command, ...) takes over normally afterwards; this hook only owns
  *        the pin for the sliver of boot time before that.
  *
