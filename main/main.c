@@ -255,6 +255,19 @@ static void handle_order_json(const char *payload) {
   }
   uint32_t v = (uint32_t)jv->valuedouble;
   int64_t at = (int64_t)jat->valuedouble;
+  /* `at` is UTC from the manager. If this master's clock isn't UTC yet (no
+   * SNTP sync since boot) or the two disagree wildly, honouring `at` could
+   * mean "in 50 years" or "an hour ago": use our own now + lead instead, so
+   * the order still takes effect promptly for this group. */
+  int64_t now = lora_link_clock_ms();
+  if (!cellular_time_synced() || at > now + 60000 || at < now - 60000) {
+    char warn[112];
+    snprintf(warn, sizeof(warn), "Order v%lu: 'at' not usable (clock %s), applying at local now+%dms",
+             (unsigned long)v, cellular_time_synced() ? "differs >60 s" : "not synced yet", CONFIG_APP_LOCAL_ORDER_LEAD_MS);
+    ESP_LOGW(TAG, "%s", warn);
+    publish_log(warn);
+    at = now + CONFIG_APP_LOCAL_ORDER_LEAD_MS;
+  }
   const char *cmds[MAX_ORDER_CMDS];
   size_t n = 0;
   const cJSON *it;
