@@ -13,12 +13,39 @@
 #include "aht10_sense.h"
 #include "led_indicator.h"
 #include "luminaria_input.h"
+#include "identity.h"
+#include "rgb_strip.h"
+#include "sx127x.h"
+#include "frame_partition.h"
 
 static void on_cellular_event(void *arg, esp_event_base_t base, int32_t id, void *event_data);
 static void on_frame_mngr_error(const char *message);
 
+/** @brief `id check`: the RFM95 answers on SPI with the expected version. */
+static bool check_radio(char *detail, size_t len)
+{
+  uint8_t v = sx127x_read_version();
+  snprintf(detail, len, "version=0x%02x", v);
+  return v == SX127X_EXPECTED_VERSION;
+}
+
+/** @brief `id check`: a valid frames image is active. */
+static bool check_frames(char *detail, size_t len)
+{
+  snprintf(detail, len, "count=%u version=%lu crc=%08lx slot=%u", frame_partition_frame_count(),
+           (unsigned long)frame_partition_version(), (unsigned long)frame_partition_crc(),
+           frame_partition_active_slot());
+  return frame_partition_frame_count() > 0;
+}
+
 void app_main(void)
 {
+  identity_init(); // first: everything below depends on who this unit is
+  rgb_strip_set_physical_led_count(identity_led_count());
+  sx127x_init();
+  identity_register_check("radio", check_radio);
+  identity_register_check("frames", check_frames);
+
   const cellular_config_t config = {
     .apn        = CONFIG_CELLULAR_APN,
     .mqtt_uri   = CONFIG_CELLULAR_MQTT_URI,
