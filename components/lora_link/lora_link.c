@@ -33,7 +33,7 @@ static const char *TAG = "lora_link";
 #define MIC_LEN          4
 #define MAX_UNITS        24
 #define POLL_PERIOD_MS   2
-#define STATUS_WAIT_MS   600
+#define STATUS_WAIT_MS   1200 /* request TX + slave reads sensors (~160 ms) + reply TX (~210 ms at SF7) */
 #define MISSES_OFFLINE   2
 #define LARGE_CORRECTION_US 50000
 
