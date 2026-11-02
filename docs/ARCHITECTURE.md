@@ -1487,7 +1487,7 @@ under a 400 ms cap. At BW500, divide by 4.
 | `dst` | 3 | Target: group + unit. Unit `0xFF` = the whole group; group `0xFFFF` = everyone listening. |
 | `seq` | 2 | Per-sender sequence number |
 | payload | ≤ 200 | Type-specific |
-| `mic` | 4 | Truncated AES-CMAC over everything above |
+| `mic` | 4 | Truncated HMAC-SHA256 over everything above (implemented; AES-CMAC would do equally well) |
 
 **Integrity and replay protection**: anyone with a 915 MHz radio can
 transmit, so every packet carries a MIC.
@@ -2023,3 +2023,33 @@ Decided:
 
 Phases 2 and 3 both have to be done before the first multi-group
 installation goes live.
+
+### 12.17 Implementation status (firmware 2.0.0)
+
+Implemented for the first test (one installation, one group of 5 units),
+each feature in its own commit:
+
+| Part | Where | Notes |
+|---|---|---|
+| Partition table (§12.11), rollback | `partitions.csv`, `sdkconfig.defaults` | Rollback is enabled; the app marks itself valid once MQTT is up (master) or its master is heard (slave). |
+| A/B frames slots with header (§12.11) | `components/frame_partition`, `tools/build_frames_blob.py` | The frame count now comes from the image header, not NVS (§6 is superseded). Write/validate/activate API exists; nothing calls it yet (frames OTA). |
+| LED variants (§12.6) | `components/rgb_strip` | ×3 upscaling at output. |
+| Flash-time identity + shell (§12.3) | `components/identity`, `main/self_test.c` | `id show/set/check/erase`, writes only in the first 60 s. `id check`: identity, radio, frames, modem vs role. |
+| RFM95 driver (§12.7) | `components/sx127x` | Polled IRQs (no DIO0), PA_BOOST, NRESET released to high-Z. |
+| Deterministic, clock-based rendering (§12.8, §12.10) | `components/frame_mngr` | Scenes, numbered orders with apply time, adopt/replicate state, loop picks hashed from installation + version. FreeRTOS tick raised to 1 kHz. |
+| Group protocol (§12.5 group part, §12.7, §12.9) | `components/lora_link` | Beacon + scene ×3, clock alignment, roll call, offline detection, MIC + replay protection. **Interim:** group G uses channel `(G-1) mod 8` (masters don't pick channels yet). |
+| MQTT plumbing (§12.4.3) | `components/cellular` | 512-byte payloads, multiple subscriptions, retained delivery, Last Will, persistent session, GPS/IMEI getters, SMS hook, smooth SNTP. |
+| Installation app (§12.8, §12.9) | `main/` | Order rules, scene relay + retained scene, JSON status, hello/online, SMS routing, `NET0/1` on the master's maintenance topic. **Interim:** an order gap is logged and applied anyway (no neighbour to catch up from in a one-group installation). Orders whose `at` isn't usable (master's clock not synced yet) apply at local now + lead. |
+| Flashing station and tests | `tools/` | `make_release.py`, `flash_unit.py`, `test_boot_cycles.py`, `test_installation.py` (stand-in for the installation manager). Operator guide: `docs/GUIA_GRABACION_Y_PRUEBAS.md`. |
+| Backend changes | `docs/BACKEND_CHANGES.md` | What `mqtt-app` needs: installation manager with numbering, topic routing, JSON status. |
+
+**Not implemented yet:** the backbone between masters (§12.5: clock tree
+across groups, scene convergence between masters, group-channel selection,
+lost slaves); OTA of any kind (§12.12), including the slave-side receive that
+must be in the first *deployed* release (not needed for the bench test);
+logic-version follower mode; private broker. A multi-group installation
+needs the backbone before it can stay in sync across groups.
+
+**Not yet verified on hardware:** everything above compiles cleanly (ESP-IDF
+v6.0-dev), but has not run on a board yet. The 5-unit test is the first time
+it does.
