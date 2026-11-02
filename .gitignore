@@ -1,4 +1,6 @@
 .vscode
 build
 tools/*.bin
-managed_componentsrelease
+managed_components
+release
+__pycache__
