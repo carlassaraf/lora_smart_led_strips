@@ -185,6 +185,18 @@ static bool                     s_notify_disabled = false;
  *  file did) made message_prefix() incorrectly flip back to "no time
  *  sync" once an hour. */
 static bool                     s_time_synced = false;
+/** App hook for SMS commands other than NET -- see cellular_set_sms_cmd_handler(). */
+static cellular_sms_cmd_handler_t s_sms_cmd_handler = NULL;
+/** Set once the modem answers any AT command -- see cellular_modem_seen(). */
+static volatile bool            s_modem_seen = false;
+/** Boot GPS fix as numbers (s_boot_gps_location holds the Maps link). */
+static double                   s_gps_lat = 0, s_gps_lon = 0;
+static bool                     s_gps_valid = false;
+static char                     s_imei[24] = {0};
+/** Subscribe acks still expected for the current connection; READY is
+ *  posted once all of them arrived. */
+static volatile int             s_subs_pending = 0;
+static volatile bool            s_ready = false;
 
 /** @brief Reset the failure/reset-cycle counters once a connection is fully up. Called from mqtt_event_handler(). */
 static void mark_connected(void) {
@@ -233,44 +245,58 @@ static void ppp_status_event_handler(void *arg, esp_event_base_t base, int32_t i
 static void mqtt_event_handler(void *arg, esp_event_base_t base, int32_t event_id, void *event_data) {
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
     switch ((esp_mqtt_event_id_t)event_id) {
-    case MQTT_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "MQTT connected, subscribing to %s", s_config.sub_topic);
-        if (esp_mqtt_client_subscribe(event->client, s_config.sub_topic, 0) < 0) {
-            /* Doesn't mean the connection is dead -- SV_MQTT's
-             * CELLULAR_SUBSCRIBE_TIMEOUT_MS wait (guarding exactly this: no
-             * BIT_MQTT_SUBSCRIBED ever arriving) will catch it either way. */
-            ESP_LOGW(TAG, "esp_mqtt_client_subscribe() rejected immediately");
+    case MQTT_EVENT_CONNECTED: {
+        s_ready = false;
+        int n = 0;
+        for (int i = 0; i < CELLULAR_MAX_SUBS; ++i) {
+            if (s_config.sub_topics[i][0] == '\0') continue;
+            ESP_LOGI(TAG, "MQTT connected, subscribing to %s", s_config.sub_topics[i]);
+            if (esp_mqtt_client_subscribe(event->client, s_config.sub_topics[i], 1) < 0) {
+                /* Doesn't mean the connection is dead -- SV_MQTT's
+                 * CELLULAR_SUBSCRIBE_TIMEOUT_MS wait (guarding exactly this: no
+                 * BIT_MQTT_SUBSCRIBED ever arriving) will catch it either way. */
+                ESP_LOGW(TAG, "esp_mqtt_client_subscribe(%s) rejected immediately", s_config.sub_topics[i]);
+            } else {
+                n++;
+            }
         }
+        s_subs_pending = n;
         break;
+    }
     case MQTT_EVENT_SUBSCRIBED:
-        mark_connected();
-        xEventGroupSetBits(s_events, BIT_MQTT_SUBSCRIBED);
-        esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_READY, NULL, 0, portMAX_DELAY);
+        /* One ack per subscription: the app is told READY once all are in. */
+        if (--s_subs_pending <= 0 && !s_ready) {
+            s_ready = true;
+            mark_connected();
+            xEventGroupSetBits(s_events, BIT_MQTT_SUBSCRIBED);
+            esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_READY, NULL, 0, portMAX_DELAY);
+        }
         break;
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "MQTT disconnected");
+        s_ready = false;
         xEventGroupSetBits(s_events, BIT_MQTT_LOST);
         break;
     case MQTT_EVENT_DATA: {
-        if (event->retain) {
-            /* A retained message is whatever was last published to this
-             * topic, replayed by the broker to every new subscriber -- not
-             * a command anyone actually just sent. Without this, a stray
-             * retained publish (e.g. leftover from manual testing) gets
-             * re-delivered and re-"received" as a command on every single
-             * (re)connect, forever, until someone remembers to clear it on
-             * the broker (publish empty with retain=true). */
-            ESP_LOGI(TAG, "Ignoring retained message on topic %.*s", event->topic_len, event->topic);
+        /* Retained messages are delivered too, flagged: the app accepts a
+         * retained scene but must ignore a retained command (a stale one would
+         * otherwise be replayed on every reconnect). Messages that don't fit
+         * (or arrive fragmented) are dropped rather than truncated -- a cut
+         * JSON order is wrong, not just short. */
+        if ((size_t)event->topic_len >= CELLULAR_TOPIC_MAX ||
+            (size_t)event->data_len >= CELLULAR_PAYLOAD_MAX ||
+            event->total_data_len != event->data_len) {
+            ESP_LOGW(TAG, "Dropping oversized MQTT message on %.*s (%d bytes)",
+                     event->topic_len, event->topic, event->total_data_len);
             break;
         }
-        /* Truncate to the fixed-size event payload — matches this project's
-         * short command grammar ("BLK:200", "ROT:100", "5", ...). */
-        cellular_mqtt_data_t msg = {0};
-        size_t tlen = (size_t)event->topic_len < sizeof(msg.topic) - 1 ? (size_t)event->topic_len : sizeof(msg.topic) - 1;
-        size_t plen = (size_t)event->data_len  < sizeof(msg.payload) - 1 ? (size_t)event->data_len  : sizeof(msg.payload) - 1;
-        memcpy(msg.topic, event->topic, tlen);
-        memcpy(msg.payload, event->data, plen);
-        esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_MQTT_DATA, &msg, sizeof(msg), portMAX_DELAY);
+        cellular_mqtt_data_t *msg = calloc(1, sizeof(*msg));
+        if (!msg) break;
+        memcpy(msg->topic, event->topic, (size_t)event->topic_len);
+        memcpy(msg->payload, event->data, (size_t)event->data_len);
+        msg->retained = event->retain;
+        esp_event_post(CELLULAR_EVENT, CELLULAR_EVENT_MQTT_DATA, msg, sizeof(*msg), portMAX_DELAY);
+        free(msg);
         break;
     }
     default:
@@ -298,6 +324,16 @@ static esp_err_t start_mqtt(void) {
      * to Rx Break directly (tried and reverted -- forced reconnects far more
      * often than warranted). */
     cfg.session.keepalive = CONFIG_CELLULAR_MQTT_KEEPALIVE_S;
+    /* Persistent session: QoS 1 orders published while we were briefly
+     * offline are queued by the broker and delivered on reconnect (§12.4.3). */
+    cfg.session.disable_clean_session = s_config.persistent_session;
+    if (s_config.lwt_topic[0] != '\0') {
+        cfg.session.last_will.topic   = s_config.lwt_topic;
+        cfg.session.last_will.msg     = "0";
+        cfg.session.last_will.msg_len = 1;
+        cfg.session.last_will.qos     = 1;
+        cfg.session.last_will.retain  = 1;
+    }
     if (s_config.username[0] != '\0') {
         cfg.credentials.username                    = s_config.username;
         cfg.credentials.authentication.password     = s_config.password;
@@ -324,6 +360,7 @@ static esp_err_t start_mqtt(void) {
  *       sees ESP_ERR_INVALID_STATE afterwards — never a dangling handle.
  */
 static void stop_mqtt(void) {
+    s_ready = false;
     xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
     if (s_mqtt) {
         esp_mqtt_client_stop(s_mqtt);
@@ -530,7 +567,7 @@ static void message_prefix(char *buf, size_t len) {
     } else {
         snprintf(ts, sizeof(ts), "[no time sync, t=%lldms] ", (long long)(esp_timer_get_time() / 1000));
     }
-    snprintf(buf, len, "%s %s", CONFIG_DEVICE_ID, ts);
+    snprintf(buf, len, "%s %s", s_config.device_label, ts);
 }
 
 /** @brief esp_modem_send_sms() wrapper that prefixes the same device ID + timestamp used for MQTT logs (see message_prefix()). */
@@ -617,6 +654,9 @@ static bool parse_cgpsinfo(const char *resp, char *out, size_t out_size) {
     double lon = nmea_coord_to_decimal(atof(lon_s));
     if (ns == 'S') lat = -lat;
     if (ew == 'W') lon = -lon;
+    s_gps_lat = lat;
+    s_gps_lon = lon;
+    s_gps_valid = true;
     snprintf(out, out_size, "https://maps.google.com/?q=%.6f,%.6f", lat, lon);
     return true;
 }
@@ -798,6 +838,10 @@ static void handle_sms_command(const char *sender, const char *body) {
     bool ok;
     if (strcmp(cmd, "NET") == 0) {
         ok = cellular_handle_net_cmd(payload);
+    } else if (s_sms_cmd_handler) {
+        /* The app routes it like any other order (§12.8: forwarded to the
+         * manager, or applied locally if there's no data connection). */
+        ok = s_sms_cmd_handler(cmd, payload);
     } else if (strcmp(cmd, "OUT") == 0) {
         ok = led_indicator_handle_cmd(payload);
     } else if (strcmp(cmd, "OVR") == 0) {
@@ -1029,6 +1073,14 @@ static void supervisor_task(void *arg) {
             int rssi = 0, ber = 0, reg_state = -1;
             if (esp_modem_get_signal_quality(s_dce, &rssi, &ber) == ESP_OK) {
                 ESP_LOGI(TAG, "Signal quality: rssi=%d ber=%d", rssi, ber);
+                s_modem_seen = true;
+                if (s_imei[0] == '\0') {
+                    char imei[CONFIG_ESP_MODEM_C_API_STR_MAX];
+                    if (esp_modem_get_imei(s_dce, imei) == ESP_OK) {
+                        strlcpy(s_imei, imei, sizeof(s_imei));
+                        ESP_LOGI(TAG, "IMEI %s", s_imei);
+                    }
+                }
             }
             if (esp_modem_get_network_registration_state(s_dce, &reg_state) == ESP_OK) {
                 ESP_LOGI(TAG, "Network registration state: %d", reg_state);
@@ -1306,6 +1358,10 @@ esp_err_t cellular_init(const cellular_config_t *config) {
     esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_CELLULAR_SNTP_SERVER);
     sntp_cfg.wait_for_sync = false;
     sntp_cfg.sync_cb = on_sntp_synced;
+    /* Slew small corrections instead of stepping the clock: this clock drives
+     * rendering for the whole installation (§12.10), and a step would make
+     * every animation jump. The first sync still steps (it's far off). */
+    sntp_cfg.smooth_sync = true;
     esp_err_t sntp_err = esp_netif_sntp_init(&sntp_cfg);
     if (sntp_err != ESP_OK) {
         ESP_LOGW(TAG, "esp_netif_sntp_init() failed: %s", esp_err_to_name(sntp_err));
@@ -1320,7 +1376,10 @@ esp_err_t cellular_init(const cellular_config_t *config) {
     gpio_set_level(CONFIG_CELLULAR_RESET_GPIO_NUM, 1);
 #endif
 
-    BaseType_t ok = xTaskCreate(supervisor_task, "cellular_sv", 4096, NULL, 5, NULL);
+    /* 6144, not 4096: SMS commands now go through the app's order path
+     * (cellular_set_sms_cmd_handler()), which computes a new display state
+     * and hands it to the LoRa link from this task. */
+    BaseType_t ok = xTaskCreate(supervisor_task, "cellular_sv", 6144, NULL, 5, NULL);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
@@ -1368,6 +1427,19 @@ esp_err_t cellular_set_data_enabled(bool enabled) {
 
 bool cellular_data_enabled(void) {
     return s_data_enabled;
+}
+
+void cellular_set_sms_cmd_handler(cellular_sms_cmd_handler_t fn) { s_sms_cmd_handler = fn; }
+bool cellular_modem_seen(void) { return s_modem_seen; }
+bool cellular_time_synced(void) { return s_time_synced; }
+const char *cellular_imei(void) { return s_imei; }
+bool cellular_mqtt_ready(void) { return s_ready; }
+
+bool cellular_get_location(double *lat, double *lon) {
+    if (!s_gps_valid) return false;
+    if (lat) *lat = s_gps_lat;
+    if (lon) *lon = s_gps_lon;
+    return true;
 }
 
 bool cellular_handle_net_cmd(const char *payload) {
