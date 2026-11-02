@@ -2608,6 +2608,25 @@ CONFIG_RGB_STRIP_GPIO_2=27
 # end of RGB LED Strips
 
 #
+# SX127x LoRa radio (RFM95)
+#
+# default:
+CONFIG_SX127X_PIN_MISO=12
+# default:
+CONFIG_SX127X_PIN_MOSI=13
+# default:
+CONFIG_SX127X_PIN_SCK=14
+# default:
+CONFIG_SX127X_PIN_CS=15
+# default:
+CONFIG_SX127X_PIN_RESET=2
+# default:
+CONFIG_SX127X_PIN_DIO0=-1
+# default:
+CONFIG_SX127X_SPI_FREQ_HZ=8000000
+# end of SX127x LoRa radio (RFM95)
+
+#
 # Temp Sense (LM35 board temperature)
 #
 CONFIG_TEMP_SENSE_ADC_CHANNEL=3
