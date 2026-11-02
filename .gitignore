@@ -1,4 +1,4 @@
 .vscode
 build
 tools/*.bin
-managed_components
+managed_componentsrelease
