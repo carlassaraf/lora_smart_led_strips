@@ -79,8 +79,9 @@ changes):
 |---|---|
 | `bootloader.bin` | `0x1000` |
 | `partition-table.bin` | `0x8000` |
-| `lora_rgb_controller.bin` | `0x10000` |
-| `frames_blob.bin` | `0x110000` |
+| `ota_data_initial.bin` | `0xF000` |
+| `lora_rgb_controller.bin` | `0x20000` |
+| `frames_blob.bin` | `0x320000` (`frames_0`) |
 
 ```bash
 esptool --chip esp32 --port /dev/ttyUSB0 --baud 460800 \
@@ -88,13 +89,14 @@ esptool --chip esp32 --port /dev/ttyUSB0 --baud 460800 \
     write_flash --flash_mode dio --flash_freq 40m --flash_size 4MB \
     0x1000   bootloader.bin \
     0x8000   partition-table.bin \
-    0x10000  lora_rgb_controller.bin \
-    0x110000 frames_blob.bin
+    0xF000   ota_data_initial.bin \
+    0x20000  lora_rgb_controller.bin \
+    0x320000 frames_blob.bin
 ```
 
 This does a full reflash including `frames` — appropriate for first-time
 provisioning or a clean reset. If the device already has frames provisioned
-and you're only pushing a firmware update, drop the `0x110000 frames_blob.bin`
+and you're only pushing a firmware update, drop the `0x320000 frames_blob.bin`
 pair so the frames partition (and its NVS-tracked frame count) is left alone.
 
 ### Known issue: Debian's `esptool` package is missing its stub-flasher files
@@ -120,8 +122,9 @@ Two fixes:
       write_flash --flash_mode dio --flash_freq 40m --flash_size 4MB \
       0x1000   bootloader.bin \
       0x8000   partition-table.bin \
-      0x10000  lora_rgb_controller.bin \
-      0x110000 frames_blob.bin
+      0xF000   ota_data_initial.bin \
+      0x20000  lora_rgb_controller.bin \
+      0x320000 frames_blob.bin
   ```
 
   If `460800` is flaky in `--no-stub` mode (the ROM loader is pickier about

@@ -43,9 +43,9 @@ static esp_err_t persist_frame_count(uint16_t count) {
 }
 
 esp_err_t frame_partition_init(void) {
-    s_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "frames");
+    s_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "frames_0");
     if (!s_partition) {
-        ESP_LOGE(TAG, "\"frames\" partition not found - check partitions.csv");
+        ESP_LOGE(TAG, "\"frames_0\" partition not found - check partitions.csv");
         return ESP_ERR_NOT_FOUND;
     }
     s_lock = xSemaphoreCreateMutex();
