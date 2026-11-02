@@ -390,7 +390,7 @@ static void on_frame_mngr_error(const char *message) {
   publish_log(message);
 }
 
-/** @brief Maintenance command for one unit of this group: "STA" for now. */
+/** @brief Maintenance command for one unit of this group: STA (status), ROL (roll call), NET0/NET1 (unit 0 only). */
 static void handle_maintenance(const char *topic, const char *payload) {
   /* topic = <p>/<inst>/<group>/<unit>/cmd */
   const char *end = strrchr(topic, '/');
@@ -405,6 +405,10 @@ static void handle_maintenance(const char *topic, const char *payload) {
   } else if (strncmp(payload, "ROL", 3) == 0) {
     lora_link_request_rollcall();
     publish_own_status();
+  } else if (unit == 0 && strncmp(payload, "NET", 3) == 0) {
+    /* NET is about this master's own data connection (§3.8), so it's a
+     * maintenance command for unit 0, not an installation-wide order. */
+    if (!cellular_handle_net_cmd(payload + 3)) publish_log("Rejected NET payload (must be NET0 or NET1)");
   } else {
     char msg[96 + CELLULAR_TOPIC_MAX];
     snprintf(msg, sizeof(msg), "Rejected maintenance command '%.8s' for unit %d (display orders go to %s)",
