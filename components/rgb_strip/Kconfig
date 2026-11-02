@@ -1,12 +1,15 @@
 menu "RGB LED Strips"
 
     config RGB_STRIP_LED_COUNT
-        int "LEDs per strip"
+        int "Logical pixels per strip"
         default 100
         help
-            Must match FRAME_PARTITION_FRAME_SIZE / 3 in the frame_partition
+            Pixels per strip that frames and effects are rendered at. Must
+            match FRAME_PARTITION_FRAME_SIZE / 3 in the frame_partition
             component (300 / 3 = 100 by default) -- frame_mngr enforces this
-            with a build-time static assert.
+            with a build-time static assert. The physical LED count (100 or
+            300) is set at runtime from the unit's identity, see
+            rgb_strip_set_physical_led_count().
 
     config RGB_STRIP_GPIO_0
         int "Strip 0 GPIO"
