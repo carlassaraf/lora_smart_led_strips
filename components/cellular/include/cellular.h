@@ -127,7 +127,7 @@ esp_err_t cellular_init(const cellular_config_t *config);
  * internally serialized against the supervisor tearing the MQTT client down
  * mid-publish. See ../../docs/ARCHITECTURE.md §3.1 for why that guard exists.
  *
- * @param topic   Destination topic, e.g. CONFIG_CELLULAR_MQTT_PUB_TOPIC.
+ * @param topic   Destination topic, e.g. the installation log topic.
  * @param payload NUL-terminated payload to publish.
  * @param qos     MQTT QoS level (0, 1, or 2).
  * @param retain  Set the broker retain flag.
@@ -141,10 +141,17 @@ esp_err_t cellular_init(const cellular_config_t *config);
 esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos, bool retain);
 
 /**
+ * @brief Like cellular_mqtt_publish(), but sends @p payload exactly as given
+ *        (no "<label> <timestamp> " prefix) -- for machine-readable data
+ *        such as JSON status, scenes and hello messages.
+ */
+esp_err_t cellular_mqtt_publish_raw(const char *topic, const char *payload, int qos, bool retain);
+
+/**
  * @brief Builds and publishes the same system status report used for the
  *        SMS "STA" reply (frame/loop state, signal quality, registration
  *        state, 12V-rail presence, frame storage counts) to
- *        CONFIG_CELLULAR_MQTT_PUB_TOPIC.
+ *        the configured log topic (cellular_config_t.pub_topic).
  *
  * Meant to be triggered by an MQTT command (e.g. "STA", since the MQTT
  * command grammar only looks at the first 3 bytes anyway), so it can only

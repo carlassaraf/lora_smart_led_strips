@@ -543,8 +543,8 @@ static bool is_trusted_sender(const char *sender) {
 }
 
 /**
- * @brief Writes "CONFIG_DEVICE_ID <timestamp> " (including trailing space)
- *        into buf: CONFIG_DEVICE_ID identifies which physical device sent
+ * @brief Writes "<device_label> <timestamp> " (including trailing space)
+ *        into buf: the label (e.g. "7/G03/U00") identifies which unit sent
  *        this, since multiple devices may share the same MQTT topics and
  *        trusted SMS numbers; the timestamp is a human-readable local
  *        (America/Argentina/Buenos_Aires, fixed UTC-3 -- see the TZ set in
@@ -1395,6 +1395,18 @@ esp_err_t cellular_mqtt_publish(const char *topic, const char *payload, int qos,
     xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
     if (s_mqtt) {
         int msg_id = esp_mqtt_client_publish(s_mqtt, topic, full_payload, 0, qos, retain ? 1 : 0);
+        err = (msg_id >= 0) ? ESP_OK : ESP_FAIL;
+    }
+    xSemaphoreGive(s_mqtt_lock);
+    return err;
+}
+
+esp_err_t cellular_mqtt_publish_raw(const char *topic, const char *payload, int qos, bool retain) {
+    if (!topic || !payload) return ESP_ERR_INVALID_ARG;
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_mqtt_lock, portMAX_DELAY);
+    if (s_mqtt) {
+        int msg_id = esp_mqtt_client_publish(s_mqtt, topic, payload, 0, qos, retain ? 1 : 0);
         err = (msg_id >= 0) ? ESP_OK : ESP_FAIL;
     }
     xSemaphoreGive(s_mqtt_lock);

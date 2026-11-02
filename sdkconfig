@@ -2525,11 +2525,19 @@ CONFIG_WIFI_PROV_STA_ALL_CHANNEL_SCAN=y
 # CONFIG_WIFI_PROV_STA_FAST_SCAN is not set
 # end of Wi-Fi Provisioning Manager
 
-CONFIG_DEVICE_ID="Demo"
+#
+# Installation app
+#
+# default:
+CONFIG_APP_TOPIC_PREFIX="columna"
+# default:
+CONFIG_APP_LOCAL_ORDER_LEAD_MS=1500
+# default:
+CONFIG_APP_STATUS_PERIOD_MS=300000
+# end of Installation app
+
 CONFIG_CELLULAR_APN="datos.personal.com"
 CONFIG_CELLULAR_MQTT_URI="mqtt://broker.hivemq.com"
-CONFIG_CELLULAR_MQTT_SUB_TOPIC="columna/demo"
-CONFIG_CELLULAR_MQTT_PUB_TOPIC="columna/log"
 CONFIG_CELLULAR_MQTT_USERNAME=""
 CONFIG_CELLULAR_MQTT_PASSWORD=""
 

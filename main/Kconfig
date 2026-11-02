@@ -1,16 +1,27 @@
-config DEVICE_ID
-    string "Device ID"
-    default "COL-02"
+menu "Installation app"
+
+config APP_TOPIC_PREFIX
+    string "MQTT topic prefix"
+    default "columna"
     help
-      Identifies this physical device -- give each device flashed with this
-      firmware a distinct value. Used as both the MQTT client ID (so
-      multiple devices connecting to the same broker don't fight over one
-      client ID and repeatedly kick each other offline -- the MQTT spec has
-      the broker disconnect whichever connection was already using a client
-      ID as soon as a second one connects with the same ID) and as a prefix
-      on every published log line, status report, and SMS reply/notification
-      (so messages from multiple devices sharing the same MQTT topics or
-      trusted SMS numbers can be told apart).
+      Every topic is <prefix>/<installation>/... (docs/ARCHITECTURE.md §12.8).
+      While testing on a public broker, anyone can read and publish under any
+      prefix; a hard-to-guess prefix only keeps other users' traffic out by
+      accident. The backend must use the same prefix.
+
+config APP_LOCAL_ORDER_LEAD_MS
+    int "Lead time for orders numbered locally (ms)"
+    default 1500
+    help
+      An SMS order on a master without a data connection is numbered and
+      applied locally; it takes effect this long after it's received, so the
+      master's slaves get the scene first.
+
+config APP_STATUS_PERIOD_MS
+    int "Master: publish its own status every (ms)"
+    default 300000
+
+endmenu
 
 config CELLULAR_APN
     string "APN"
@@ -24,25 +35,12 @@ config CELLULAR_MQTT_URI
     help
       The URI of the MQTT broker to connect to.
 
-config CELLULAR_MQTT_SUB_TOPIC
-    string "MQTT Topic"
-    default "columna/led"
-    help
-      The topic to subscribe to when connecting to the MQTT broker.
-
-config CELLULAR_MQTT_PUB_TOPIC
-    string "MQTT Publish Topic"
-    default "columna/log"
-    help
-      The topic to publish human-readable logs to (command acks, rejected
-      commands, status reports) when connecting to the MQTT broker.
-
 config CELLULAR_MQTT_USERNAME
     string "MQTT Username"
     default ""
     help
       The username to use when connecting to the MQTT broker.
-  
+
 config CELLULAR_MQTT_PASSWORD
     string "MQTT Password"
     default ""
