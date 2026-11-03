@@ -259,18 +259,21 @@ static void master_handle(const uint8_t *buf, size_t len, const sx127x_rx_info_t
     esp_event_post(LORA_EVENT, LORA_EVENT_STATUS, &ev, sizeof(ev), pdMS_TO_TICKS(50));
 }
 
-static void master_poll_step(void) {
-    int64_t now = esp_timer_get_time();
-    if (s_poll.current) {
-        if (now < s_poll.deadline_us) return;
-        uint8_t u = s_poll.current;
-        s_poll.current = 0;
-        if (s_poll.misses[u] < 255) s_poll.misses[u]++;
-        if (s_poll.answered_ever[u] && s_poll.misses[u] == MISSES_OFFLINE) {
-            esp_event_post(LORA_EVENT, LORA_EVENT_UNIT_OFFLINE, &u, sizeof(u), pdMS_TO_TICKS(50));
-        }
+/** @brief Give up on the unit being polled once its reply window has passed.
+ *         Runs every loop, so a pending scene can never leave a poll stuck. */
+static void master_poll_timeout(void) {
+    if (!s_poll.current || esp_timer_get_time() < s_poll.deadline_us) return;
+    uint8_t u = s_poll.current;
+    s_poll.current = 0;
+    if (s_poll.misses[u] < 255) s_poll.misses[u]++;
+    if (s_poll.answered_ever[u] && s_poll.misses[u] == MISSES_OFFLINE) {
+        esp_event_post(LORA_EVENT, LORA_EVENT_UNIT_OFFLINE, &u, sizeof(u), pdMS_TO_TICKS(50));
     }
-    if (!s_poll.to_poll) return;
+}
+
+/** @brief Send the next status request, if none is in flight. */
+static void master_poll_start(void) {
+    if (s_poll.current || !s_poll.to_poll) return;
     uint8_t u = (uint8_t)__builtin_ctz(s_poll.to_poll);
     s_poll.to_poll &= ~(1UL << u);
     uint8_t out[sizeof(hdr_t) + MIC_LEN];
@@ -321,6 +324,7 @@ static void link_task(void *arg) {
         }
 
         if (s_role == LORA_ROLE_MASTER) {
+            master_poll_timeout();
             if (scene_repeats_left > 0 && now >= next_repeat && !s_poll.current) {
                 send_scene_packet(TYPE_SCENE, &pending_scene);
                 scene_repeats_left--;
@@ -334,7 +338,7 @@ static void link_task(void *arg) {
                     s_poll.to_poll |= 0x1FFFFFEUL;
                     next_rollcall = now + (int64_t)CONFIG_LORA_ROLLCALL_MS * 1000;
                 }
-                master_poll_step();
+                master_poll_start();
             }
         }
 
