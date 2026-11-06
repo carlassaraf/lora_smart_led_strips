@@ -1028,8 +1028,8 @@ load-bearing for understanding the design.
 - Each unit has its own physical luminaria input.
 - Board: ESP32 dev kit with an **ESP32-WROOM-32D**, on a carrier PCB.
 - Radio: **RFM95** (SX1276 inside, 915 MHz) on SPI — `MISO GPIO12`,
-  `MOSI GPIO13`, `SCK GPIO14`, `CS GPIO15`, `RESET GPIO2`; DIO0/DIO1 not
-  connected. A7670 UART on GPIO18/19. **These pins are fixed for this
+  `MOSI GPIO13`, `SCK GPIO14`, `CS GPIO15`, `RESET GPIO2`, `DIO0 GPIO32`;
+  DIO1 not connected. A7670 UART on GPIO18/19. **These pins are fixed for this
   iteration** (§12.7).
 - OTA for firmware and frames: to masters over LTE, then from each master
   to its slaves over LoRa (§12.12).
@@ -1395,7 +1395,8 @@ there's no GPIO-matrix speed penalty.
 | RFM95 SCK | 14 | Toggles briefly during boot; harmless while CS is high. |
 | RFM95 CS (NSS) | 15 | Strapping pin (MTDO, boot log/SDIO timing). Its boot-time pull-up is exactly what CS needs (inactive), so this one helps rather than hurts. |
 | RFM95 RESET | 2 | **Strapping pin**: must be low or floating to enter USB download mode. See "GPIO2" below. |
-| RFM95 DIO0 / DIO1 | not connected | The driver polls instead (below). |
+| RFM95 DIO0 | 32 | TxDone/RxDone interrupt (below). Not a strapping pin. |
+| RFM95 DIO1 | not connected | Only needed for RX timeouts/CAD, which aren't used. |
 | A7670 UART TX / RX | 18 / 19 | Unchanged. |
 
 GPIO12–15 are also the JTAG pins, so JTAG debugging isn't available. A dev
@@ -1430,12 +1431,21 @@ connect with a "wrong boot mode" error. Check it once on the bench with
 the radio fitted (§12.15). If it fails, flash with the radio
 disconnected, or hold its reset low externally during flashing.
 
-**No DIO0/DIO1: polling.** The radio would raise DIO0 on TxDone/RxDone.
-Instead, `sx127x` polls `RegIrqFlags` over SPI every 1–2 ms while it waits.
-That's a register read of a few µs, so the CPU and SPI cost is negligible,
-and RX timestamps stay accurate to ~2 ms, which is enough for the clock
-(§12.10). The driver keeps a `SX127X_DIO0_GPIO` option (`-1` = poll), so a
-future board with DIO0 wired needs no code change.
+**DIO0 on GPIO32: interrupts.** The radio raises DIO0 on TxDone (mapped
+before each TX) and RxDone (mapped in RX). A rising-edge ISR timestamps the
+edge and wakes whoever waits: `sx127x_transmit()`, or `lora_link`'s task
+blocked in `sx127x_receive()` until a packet, new work (`sx127x_wake()`,
+called when an order is queued) or its next scheduled action (beacon,
+scene repeat, poll deadline, roll call; at most 1 s). RX timestamps come
+from the ISR, so they're exact rather than ±2 ms (§12.10). `RegIrqFlags`
+is still read once per wake-up, which also catches a missed edge.
+
+At boot, `sx127x_init()` tests the wire: a CAD (listen-only, nothing is
+transmitted) with DIO0 mapped to CadDone must produce an edge within
+100 ms. `id check` reports it as `CHECK dio0=…`. If the test fails, or
+`CONFIG_SX127X_PIN_DIO0` is `-1`, the driver falls back to polling
+`RegIrqFlags` every tick (1 ms), so a unit with a broken DIO0 wire still
+works, only less efficiently, and the flashing station flags it.
 
 **Power**: the dev kit's 3.3V regulator can feed the RFM95 (~120 mA peak
 while transmitting). The A7670 needs its own supply (~2 A bursts at
@@ -2008,8 +2018,8 @@ Decided:
   (§12.11).
 - Canary group soaks for a day before the rest of the installation updates
   (§12.12.3).
-- Board: ESP32-WROOM-32D dev kit. Pins are fixed for this iteration,
-  including no DIO0/DIO1, so the radio driver polls (§12.7).
+- Board: ESP32-WROOM-32D dev kit. Pins are fixed for this iteration;
+  DIO0 is on GPIO32, DIO1 isn't wired (§12.7).
 
 ### 12.16 Phased plan
 
@@ -2036,8 +2046,8 @@ each feature in its own commit:
 | Partition table (§12.11), rollback | `partitions.csv`, `sdkconfig.defaults` | Rollback is enabled; the app marks itself valid once MQTT is up (master) or its master is heard (slave). |
 | A/B frames slots with header (§12.11) | `components/frame_partition`, `tools/build_frames_blob.py` | The frame count now comes from the image header, not NVS (§6 is superseded). Write/validate/activate API exists; nothing calls it yet (frames OTA). |
 | LED variants (§12.6) | `components/rgb_strip` | ×3 upscaling at output. |
-| Flash-time identity + shell (§12.3) | `components/identity`, `main/self_test.c` | `id show/set/check/erase`, writes only in the first 60 s. `id check`: identity, radio, frames, modem vs role. |
-| RFM95 driver (§12.7) | `components/sx127x` | Polled IRQs (no DIO0), PA_BOOST, NRESET released to high-Z. |
+| Flash-time identity + shell (§12.3) | `components/identity`, `main/self_test.c` | `id show/set/check/erase`, writes only in the first 60 s. `id check`: identity, radio, DIO0, frames, modem vs role. |
+| RFM95 driver (§12.7) | `components/sx127x` | DIO0 interrupt on GPIO32 (tested at boot, polling fallback), PA_BOOST, NRESET released to high-Z. |
 | Deterministic, clock-based rendering (§12.8, §12.10) | `components/frame_mngr` | Scenes, numbered orders with apply time, adopt/replicate state, loop picks hashed from installation + version. FreeRTOS tick raised to 1 kHz. |
 | Group protocol (§12.5 group part, §12.7, §12.9) | `components/lora_link` | Beacon + scene ×3, clock alignment, roll call, offline detection, MIC + replay protection. **Interim:** group G uses channel `(G-1) mod 8` (masters don't pick channels yet). |
 | MQTT plumbing (§12.4.3) | `components/cellular` | 512-byte payloads, multiple subscriptions, retained delivery, Last Will, persistent session, GPS/IMEI getters, SMS hook, smooth SNTP. |

@@ -10,6 +10,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
+#include "esp_attr.h"
 #include "driver/spi_master.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -55,10 +56,20 @@ static const char *TAG = "sx127x";
 #define MODE_STDBY       0x01
 #define MODE_TX          0x03
 #define MODE_RX_CONT     0x05
+#define MODE_CAD         0x07
 
 #define IRQ_RX_DONE      0x40
 #define IRQ_CRC_ERROR    0x20
 #define IRQ_TX_DONE      0x08
+#define IRQ_CAD_DONE     0x04
+
+/** RegDioMapping1 bits 7-6: what DIO0 signals (LoRa mode). */
+#define DIO0_RX_DONE     0x00
+#define DIO0_TX_DONE     0x40
+#define DIO0_CAD_DONE    0x80
+
+/** How long the boot-time DIO0 test waits for CadDone (CAD takes ~2 symbols, ~2 ms at SF7). */
+#define DIO0_TEST_MS     100
 
 /** Max bytes per SPI transaction without DMA (ESP32: 64), minus the address byte. */
 #define SPI_CHUNK 63
@@ -66,6 +77,30 @@ static const char *TAG = "sx127x";
 static spi_device_handle_t s_dev;
 static SemaphoreHandle_t s_lock;
 static bool s_present;
+
+/* DIO0: the ISR timestamps the edge and gives s_event; sx127x_wake() gives
+ * it too. Without a working DIO0 (s_dio0 != OK) waits time out every tick
+ * and the flags are polled instead. */
+static SemaphoreHandle_t s_event;
+static sx127x_dio0_t s_dio0 = SX127X_DIO0_UNUSED;
+static volatile uint32_t s_dio0_count;
+static volatile int64_t s_dio0_us;
+static uint32_t s_dio0_seen; /**< s_dio0_count when the last edge was accounted for (under s_lock) */
+static volatile bool s_force_poll; /**< `lora poll`: ignore a working DIO0 (A/B test) */
+
+/* Diagnostics (`lora` shell command). */
+static uint32_t s_tx_ok, s_tx_timeout, s_rx_ok, s_rx_crc;
+
+/* Reset detection: RegPaConfig as apply_config_unlocked() wrote it. Its
+ * power-on default (0x4F) never matches ours (PaSelect = 1), so a mismatch
+ * means the radio reset (brownout, NRESET glitch) and lost its settings. */
+static uint8_t s_pa_config;
+static uint32_t s_radio_resets;
+
+/** @brief True when waits can rely on DIO0 edges. */
+static bool use_dio0(void) {
+    return s_dio0 == SX127X_DIO0_OK && !s_force_poll;
+}
 static sx127x_config_t s_cfg = {
     .freq_hz = 915200000, .sf = 7, .bw_hz = 125000, .cr = 5,
     .tx_power_dbm = 14, .sync_word = 0x12, .preamble = 8,
@@ -169,7 +204,8 @@ static esp_err_t apply_config_unlocked(const sx127x_config_t *c) {
     /* PA_BOOST is the only output the RFM95 wires (PaSelect = 1).
      * Pout = 17 - (15 - OutputPower) dBm  ->  OutputPower = dBm - 2. */
     int8_t dbm = c->tx_power_dbm < 2 ? 2 : (c->tx_power_dbm > 17 ? 17 : c->tx_power_dbm);
-    if (err == ESP_OK) err = write_reg_unlocked(REG_PA_CONFIG, (uint8_t)(0x80 | 0x70 | (dbm - 2)));
+    s_pa_config = (uint8_t)(0x80 | 0x70 | (dbm - 2));
+    if (err == ESP_OK) err = write_reg_unlocked(REG_PA_CONFIG, s_pa_config);
     if (err == ESP_OK) err = write_reg_unlocked(REG_PA_DAC, 0x84);          /* normal (not +20 dBm) */
     if (err == ESP_OK) err = write_reg_unlocked(REG_OCP, 0x20 | 0x11);      /* OCP on, 140 mA */
     if (err == ESP_OK) err = write_reg_unlocked(REG_LNA, 0x23);             /* max gain, HF boost */
@@ -189,10 +225,70 @@ static esp_err_t apply_config_unlocked(const sx127x_config_t *c) {
     return err;
 }
 
+static void IRAM_ATTR dio0_isr(void *arg) {
+    (void)arg;
+    s_dio0_us = esp_timer_get_time();
+    s_dio0_count++;
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_event, &woken);
+    if (woken) portYIELD_FROM_ISR();
+}
+
+static esp_err_t dio0_setup(void) {
+#if CONFIG_SX127X_PIN_DIO0 >= 0
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << CONFIG_SX127X_PIN_DIO0,
+        .mode = GPIO_MODE_INPUT,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE, /* DIO0 is push-pull; keeps the line quiet while the radio resets */
+        .intr_type = GPIO_INTR_POSEDGE,
+    };
+    esp_err_t err = gpio_config(&io);
+    if (err != ESP_OK) return err;
+    err = gpio_install_isr_service(0);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err; /* INVALID_STATE: already installed */
+    return gpio_isr_handler_add(CONFIG_SX127X_PIN_DIO0, dio0_isr, NULL);
+#else
+    return ESP_OK;
+#endif
+}
+
+/**
+ * @brief Check the DIO0 wire: run a CAD (listens only, nothing is
+ *        transmitted) with DIO0 mapped to CadDone, and expect the edge.
+ * @return OK, or FAULT if the radio flagged CadDone but no edge reached the pin.
+ */
+static sx127x_dio0_t dio0_test_unlocked(void) {
+    xSemaphoreTake(s_event, 0);
+    uint32_t before = s_dio0_count;
+    write_reg_unlocked(REG_IRQ_FLAGS, 0xFF);
+    write_reg_unlocked(REG_DIO_MAPPING_1, DIO0_CAD_DONE);
+    set_mode_unlocked(MODE_CAD);
+    int64_t deadline = esp_timer_get_time() + DIO0_TEST_MS * 1000;
+    uint8_t flags = 0;
+    do {
+        xSemaphoreTake(s_event, pdMS_TO_TICKS(10));
+        read_reg_unlocked(REG_IRQ_FLAGS, &flags);
+    } while (s_dio0_count == before && esp_timer_get_time() < deadline);
+    write_reg_unlocked(REG_IRQ_FLAGS, 0xFF);
+    write_reg_unlocked(REG_DIO_MAPPING_1, DIO0_RX_DONE);
+    set_mode_unlocked(MODE_STDBY);
+    xSemaphoreTake(s_event, 0);
+    s_dio0_seen = s_dio0_count;
+    bool edge = s_dio0_count != before;
+    if (edge) {
+        ESP_LOGI(TAG, "DIO0 on GPIO%d works: interrupts instead of polling", CONFIG_SX127X_PIN_DIO0);
+        return SX127X_DIO0_OK;
+    }
+    ESP_LOGE(TAG, "DIO0 test failed on GPIO%d (CadDone %s, no edge on the pin) - check the DIO0 wire; polling instead",
+             CONFIG_SX127X_PIN_DIO0, (flags & IRQ_CAD_DONE) ? "flagged" : "not flagged");
+    return SX127X_DIO0_FAULT;
+}
+
 esp_err_t sx127x_init(void) {
     if (s_dev) return s_present ? ESP_OK : ESP_ERR_NOT_FOUND;
     s_lock = xSemaphoreCreateMutex();
-    if (!s_lock) return ESP_ERR_NO_MEM;
+    s_event = xSemaphoreCreateBinary();
+    if (!s_lock || !s_event) return ESP_ERR_NO_MEM;
 
     spi_bus_config_t bus = {
         .mosi_io_num = CONFIG_SX127X_PIN_MOSI,
@@ -231,6 +327,15 @@ esp_err_t sx127x_init(void) {
     s_present = true;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     err = apply_config_unlocked(&s_cfg);
+    if (err == ESP_OK && CONFIG_SX127X_PIN_DIO0 >= 0) {
+        esp_err_t e = dio0_setup();
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "DIO0 GPIO%d setup failed: %s; polling instead", CONFIG_SX127X_PIN_DIO0, esp_err_to_name(e));
+            s_dio0 = SX127X_DIO0_FAULT;
+        } else {
+            s_dio0 = dio0_test_unlocked();
+        }
+    }
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "SX127x ready (RegVersion=0x%02x)", version);
     return err;
@@ -238,6 +343,57 @@ esp_err_t sx127x_init(void) {
 
 bool sx127x_present(void) {
     return s_present;
+}
+
+sx127x_dio0_t sx127x_dio0_status(void) {
+    return s_dio0;
+}
+
+void sx127x_set_polling(bool force) {
+    s_force_poll = force;
+    sx127x_wake();
+}
+
+void sx127x_get_diag(sx127x_diag_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->dio0 = s_dio0;
+    out->polling = !use_dio0();
+    out->dio0_edges = s_dio0_count;
+    out->dio0_level = -1;
+#if CONFIG_SX127X_PIN_DIO0 >= 0
+    out->dio0_level = gpio_get_level(CONFIG_SX127X_PIN_DIO0);
+#endif
+    if (!s_present) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    out->tx_ok = s_tx_ok;
+    out->tx_timeout = s_tx_timeout;
+    out->rx_ok = s_rx_ok;
+    out->rx_crc = s_rx_crc;
+    out->radio_resets = s_radio_resets;
+    read_reg_unlocked(REG_OP_MODE, &out->op_mode);
+    read_reg_unlocked(REG_IRQ_FLAGS, &out->irq_flags);
+    read_reg_unlocked(REG_DIO_MAPPING_1, &out->dio_mapping1);
+    xSemaphoreGive(s_lock);
+}
+
+void sx127x_wake(void) {
+    if (s_event) xSemaphoreGive(s_event);
+}
+
+/**
+ * @brief Block until DIO0 rises, sx127x_wake() is called or @p until_us
+ *        passes. Without a working DIO0, returns after one tick so the
+ *        caller polls the flags instead.
+ */
+static void wait_event(int64_t until_us) {
+    int64_t left_us = until_us - esp_timer_get_time();
+    if (left_us <= 0) return;
+    TickType_t ticks = 1;
+    if (use_dio0()) {
+        ticks = pdMS_TO_TICKS((uint32_t)((left_us + 999) / 1000));
+        if (ticks == 0) ticks = 1;
+    }
+    xSemaphoreTake(s_event, ticks);
 }
 
 uint8_t sx127x_read_version(void) {
@@ -277,15 +433,51 @@ esp_err_t sx127x_standby(void) {
     return err;
 }
 
+/**
+ * @brief Detect a radio that reset behind the driver's back and restore its
+ *        configuration (leaves it in standby).
+ *
+ * A reset radio comes back in FSK mode with default registers. Left alone,
+ * the next TX would still "succeed" (the mode write sets LoRa again from
+ * sleep) but on 434 MHz through the RFO pin the RFM95 doesn't wire: nobody
+ * hears it and nothing reports an error. So this runs before every TX,
+ * before entering RX, and on every RX wake-up.
+ * @return true if the radio had to be reconfigured.
+ */
+static bool restore_if_reset_unlocked(void) {
+    uint8_t op = 0, pa = 0;
+    if (read_reg_unlocked(REG_OP_MODE, &op) != ESP_OK || read_reg_unlocked(REG_PA_CONFIG, &pa) != ESP_OK) return false;
+    if ((op & MODE_LONG_RANGE) && pa == s_pa_config) return false;
+    s_radio_resets++;
+    ESP_LOGW(TAG, "Radio lost its configuration (RegOpMode=0x%02x RegPaConfig=0x%02x, expected 0x%02x): "
+             "it reset (supply dip?). Reconfigured (%lu so far)",
+             op, pa, s_pa_config, (unsigned long)s_radio_resets);
+    apply_config_unlocked(&s_cfg);
+    return true;
+}
+
+/** @brief After a TX that never signalled TxDone: restore a reset radio, log the state. */
+static void recover_after_tx_timeout(void) {
+    uint8_t flags = 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    read_reg_unlocked(REG_IRQ_FLAGS, &flags);
+    bool reset = restore_if_reset_unlocked();
+    if (!reset) set_mode_unlocked(MODE_STDBY);
+    xSemaphoreGive(s_lock);
+    ESP_LOGW(TAG, "TX timeout (RegIrqFlags=0x%02x)%s", flags, reset ? ": the radio had reset during the TX" : "");
+}
+
 esp_err_t sx127x_transmit(const uint8_t *data, size_t len, uint32_t timeout_ms, int64_t *tx_start_us) {
     if (!s_present) return ESP_ERR_INVALID_STATE;
     if (!data || len == 0 || len > SX127X_MAX_PAYLOAD) return ESP_ERR_INVALID_SIZE;
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    restore_if_reset_unlocked();
     esp_err_t err = set_mode_unlocked(MODE_STDBY);
     if (err == ESP_OK) err = write_reg_unlocked(REG_FIFO_ADDR_PTR, 0x00);
     if (err == ESP_OK) err = write_fifo_unlocked(data, len);
     if (err == ESP_OK) err = write_reg_unlocked(REG_PAYLOAD_LENGTH, (uint8_t)len);
+    if (err == ESP_OK) err = write_reg_unlocked(REG_DIO_MAPPING_1, DIO0_TX_DONE);
     if (err == ESP_OK) err = write_reg_unlocked(REG_IRQ_FLAGS, 0xFF);
     if (err == ESP_OK) {
         if (tx_start_us) *tx_start_us = esp_timer_get_time();
@@ -302,34 +494,37 @@ esp_err_t sx127x_transmit(const uint8_t *data, size_t len, uint32_t timeout_ms, 
         if (err == ESP_OK && (flags & IRQ_TX_DONE)) {
             write_reg_unlocked(REG_IRQ_FLAGS, IRQ_TX_DONE);
             set_mode_unlocked(MODE_STDBY);
+            s_tx_ok++;
             xSemaphoreGive(s_lock);
             return ESP_OK;
         }
         xSemaphoreGive(s_lock);
         if (err != ESP_OK) return err;
         if (esp_timer_get_time() > deadline) {
-            sx127x_standby();
+            s_tx_timeout++;
+            recover_after_tx_timeout();
             return ESP_ERR_TIMEOUT;
         }
-        vTaskDelay(1);
+        wait_event(deadline);
     }
 }
 
 esp_err_t sx127x_start_rx(void) {
     if (!s_present) return ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    restore_if_reset_unlocked();
     esp_err_t err = set_mode_unlocked(MODE_STDBY);
     if (err == ESP_OK) err = write_reg_unlocked(REG_FIFO_ADDR_PTR, 0x00);
+    if (err == ESP_OK) err = write_reg_unlocked(REG_DIO_MAPPING_1, DIO0_RX_DONE);
     if (err == ESP_OK) err = write_reg_unlocked(REG_IRQ_FLAGS, 0xFF);
+    s_dio0_seen = s_dio0_count; /* edges so far were TxDone: not this RX's */
     if (err == ESP_OK) err = set_mode_unlocked(MODE_RX_CONT);
     xSemaphoreGive(s_lock);
     return err;
 }
 
-esp_err_t sx127x_poll_rx(uint8_t *buf, size_t buf_size, size_t *len, sx127x_rx_info_t *info) {
-    if (!s_present) return ESP_ERR_INVALID_STATE;
-    if (!buf || !len) return ESP_ERR_INVALID_ARG;
-
+/** @brief Read the packet RxDone flagged, if any (ESP_ERR_NOT_FOUND if none). */
+static esp_err_t read_packet(uint8_t *buf, size_t buf_size, size_t *len, sx127x_rx_info_t *info) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     uint8_t flags = 0;
     esp_err_t err = read_reg_unlocked(REG_IRQ_FLAGS, &flags);
@@ -337,12 +532,19 @@ esp_err_t sx127x_poll_rx(uint8_t *buf, size_t buf_size, size_t *len, sx127x_rx_i
         xSemaphoreGive(s_lock);
         return err != ESP_OK ? err : ESP_ERR_NOT_FOUND;
     }
+    /* The DIO0 edge's timestamp is exact; use it if this RX produced one
+     * (a missed edge falls back to "now", like polling). */
     int64_t now = esp_timer_get_time();
+    uint32_t count = s_dio0_count;
+    if (use_dio0() && count != s_dio0_seen) now = s_dio0_us;
+    s_dio0_seen = count;
     write_reg_unlocked(REG_IRQ_FLAGS, 0xFF);
     if (flags & IRQ_CRC_ERROR) {
+        s_rx_crc++;
         xSemaphoreGive(s_lock);
         return ESP_ERR_INVALID_CRC;
     }
+    s_rx_ok++;
 
     uint8_t nb = 0, cur = 0, snr_raw = 0, rssi_raw = 0;
     read_reg_unlocked(REG_RX_NB_BYTES, &nb);
@@ -366,6 +568,23 @@ esp_err_t sx127x_poll_rx(uint8_t *buf, size_t buf_size, size_t *len, sx127x_rx_i
         info->rx_done_us = now;
     }
     return ESP_OK;
+}
+
+esp_err_t sx127x_receive(uint8_t *buf, size_t buf_size, size_t *len, sx127x_rx_info_t *info, uint32_t timeout_ms) {
+    if (!s_present) return ESP_ERR_INVALID_STATE;
+    if (!buf || !len) return ESP_ERR_INVALID_ARG;
+    /* Check first, even with DIO0: also the safety net for a missed edge. */
+    esp_err_t err = read_packet(buf, buf_size, len, info);
+    if (err != ESP_ERR_NOT_FOUND || timeout_ms == 0) return err;
+    wait_event(esp_timer_get_time() + (int64_t)timeout_ms * 1000);
+    err = read_packet(buf, buf_size, len, info);
+    if (err != ESP_ERR_NOT_FOUND) return err;
+    /* Nothing arrived: make sure the radio is still configured and listening. */
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool reset = restore_if_reset_unlocked();
+    xSemaphoreGive(s_lock);
+    if (reset) sx127x_start_rx();
+    return ESP_ERR_NOT_FOUND;
 }
 
 uint32_t sx127x_airtime_us(size_t payload_len) {

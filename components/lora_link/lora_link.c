@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "nvs.h"
+#include "esp_console.h"
 #include "mbedtls/md.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -32,7 +33,7 @@ static const char *TAG = "lora_link";
 
 #define MIC_LEN          4
 #define MAX_UNITS        24
-#define POLL_PERIOD_MS   2
+#define IDLE_WAKE_MS     1000 /* longest sleep with nothing scheduled: also re-checks the radio if a DIO0 edge was missed */
 #define STATUS_WAIT_MS   1200 /* request TX + slave reads sensors (~160 ms) + reply TX (~210 ms at SF7) */
 #define MISSES_OFFLINE   2
 #define LARGE_CORRECTION_US 50000
@@ -86,6 +87,14 @@ static volatile int16_t s_last_correction_ms;
 static volatile int16_t s_last_rssi;
 static volatile int8_t s_last_snr;
 static bool s_utc;
+
+/* Diagnostics (`lora` shell command). */
+static struct {
+    uint32_t sent[5];          /**< By packet type (TYPE_*) */
+    uint32_t tx_fail;
+    uint32_t accepted;
+    uint32_t rej_short, rej_mic, rej_header, rej_replay;
+} s_stats;
 
 /* Replay protection: last (boot, seq) per sender unit (0 = master). */
 static struct { bool seen; uint16_t boot; uint16_t seq; } s_replay[MAX_UNITS + 1];
@@ -162,7 +171,13 @@ static size_t build(uint8_t *buf, uint8_t type, uint8_t dst_unit, const void *pa
 static void send_and_listen(const uint8_t *buf, size_t len) {
     uint32_t timeout = sx127x_airtime_us(len) / 1000 + 200;
     esp_err_t err = sx127x_transmit(buf, len, timeout, NULL);
-    if (err != ESP_OK) ESP_LOGW(TAG, "TX failed: %s", esp_err_to_name(err));
+    uint8_t type = ((const hdr_t *)buf)->type;
+    if (err != ESP_OK) {
+        s_stats.tx_fail++;
+        ESP_LOGW(TAG, "TX failed: %s", esp_err_to_name(err));
+    } else if (type < 5) {
+        s_stats.sent[type]++;
+    }
     sx127x_start_rx();
 }
 
@@ -173,6 +188,8 @@ static void send_scene_packet(uint8_t type, const lora_scene_t *scene) {
     p.clock_ms = lora_link_clock_ms();
     size_t len = build(buf, type, 0xFF, &p, sizeof(p));
     send_and_listen(buf, len);
+    ESP_LOGI(TAG, "Sent %s v%lu (%u bytes)", type == TYPE_BEACON ? "beacon" : "scene",
+             (unsigned long)scene->state.version, (unsigned)len);
 }
 
 static bool accept_replay(uint8_t unit, uint16_t boot, uint16_t seq) {
@@ -218,6 +235,8 @@ static void slave_handle(const uint8_t *buf, size_t len, const sx127x_rx_info_t 
         memcpy(&p, payload, sizeof(p));
         s_last_rssi = info->rssi_dbm;
         s_last_snr = info->snr_db;
+        ESP_LOGI(TAG, "Got %s v%lu from master, RSSI %d dBm, SNR %d dB", h->type == TYPE_BEACON ? "beacon" : "scene",
+                 (unsigned long)p.scene.state.version, info->rssi_dbm, info->snr_db);
         slave_align_clock(&p, len, info);
         esp_event_post(LORA_EVENT, LORA_EVENT_SCENE, &p.scene, sizeof(p.scene), pdMS_TO_TICKS(50));
     } else if (h->type == TYPE_STATUS_REQ && h->dst_unit == s_unit) {
@@ -285,15 +304,55 @@ static void master_poll_start(void) {
 
 /* ------------------------------------------------------------------ */
 
-static bool verify(const uint8_t *buf, size_t len) {
-    if (len < sizeof(hdr_t) + MIC_LEN) return false;
+/** @brief Earliest time the link task has something to do, given the master's schedule. */
+static int64_t next_wake_us(int64_t now, int scene_repeats_left, int64_t next_repeat,
+                            int64_t next_beacon, int64_t next_rollcall) {
+    int64_t wake = now + (int64_t)IDLE_WAKE_MS * 1000;
+    if (uxQueueMessagesWaiting(s_queue)) return now;
+    if (s_role != LORA_ROLE_MASTER) return wake;
+    if (s_poll.current) {
+        /* Scenes, beacons and polls wait for the reply (an RX wakes us) or its deadline. */
+        return s_poll.deadline_us < wake ? s_poll.deadline_us : wake;
+    }
+    if (scene_repeats_left > 0 && next_repeat < wake) wake = next_repeat;
+    if (next_beacon < wake) wake = next_beacon;
+    if (scene_repeats_left == 0) {
+        if (s_poll.to_poll) return now;
+        if (next_rollcall < wake) wake = next_rollcall;
+    }
+    return wake;
+}
+
+/** @brief Integrity, addressing and replay checks. Rejections are logged:
+ *         they're how a wrong key, installation or group shows up. */
+static bool verify(const uint8_t *buf, size_t len, const sx127x_rx_info_t *info) {
+    if (len < sizeof(hdr_t) + MIC_LEN) {
+        s_stats.rej_short++;
+        ESP_LOGW(TAG, "Rejected %u-byte packet: too short (RSSI %d)", (unsigned)len, info->rssi_dbm);
+        return false;
+    }
     uint8_t m[MIC_LEN];
     mic(buf, len - MIC_LEN, m);
-    if (memcmp(m, buf + len - MIC_LEN, MIC_LEN) != 0) return false;
+    if (memcmp(m, buf + len - MIC_LEN, MIC_LEN) != 0) {
+        s_stats.rej_mic++;
+        ESP_LOGW(TAG, "Rejected packet: bad MIC (another network key, or foreign traffic; RSSI %d)", info->rssi_dbm);
+        return false;
+    }
     const hdr_t *h = (const hdr_t *)buf;
-    if (h->ver != PROTO_VERSION || h->inst != s_inst || h->dst_group != s_group || h->src_group != s_group) return false;
-    if (h->dst_unit != 0xFF && h->dst_unit != s_unit) return false;
-    return accept_replay(h->src_unit, h->boot, h->seq);
+    if (h->dst_unit != 0xFF && h->dst_unit != s_unit) return false; /* for another unit: normal, not counted */
+    if (h->ver != PROTO_VERSION || h->inst != s_inst || h->dst_group != s_group || h->src_group != s_group) {
+        s_stats.rej_header++;
+        ESP_LOGW(TAG, "Rejected packet from %u/G%02u/U%02u (ver %u, type %u): not this installation/group",
+                 h->inst, h->src_group, h->src_unit, h->ver, h->type);
+        return false;
+    }
+    if (!accept_replay(h->src_unit, h->boot, h->seq)) {
+        s_stats.rej_replay++;
+        ESP_LOGD(TAG, "Dropped repeat from U%02u (boot %u, seq %u)", h->src_unit, h->boot, h->seq);
+        return false;
+    }
+    s_stats.accepted++;
+    return true;
 }
 
 static void link_task(void *arg) {
@@ -342,19 +401,59 @@ static void link_task(void *arg) {
             }
         }
 
+        /* Sleep until a packet (DIO0), new work (sx127x_wake) or the next scheduled action. */
+        now = esp_timer_get_time();
+        int64_t wake = next_wake_us(now, scene_repeats_left, next_repeat, next_beacon, next_rollcall);
+        uint32_t wait_ms = wake <= now ? 0 : (uint32_t)((wake - now + 999) / 1000);
         size_t len = 0;
         sx127x_rx_info_t info;
-        esp_err_t err = sx127x_poll_rx(rx, sizeof(rx), &len, &info);
+        esp_err_t err = sx127x_receive(rx, sizeof(rx), &len, &info, wait_ms);
         if (err == ESP_OK) {
-            if (verify(rx, len)) {
+            if (verify(rx, len, &info)) {
                 if (s_role == LORA_ROLE_MASTER) master_handle(rx, len, &info);
                 else slave_handle(rx, len, &info);
             }
         } else if (err == ESP_ERR_INVALID_CRC) {
             ESP_LOGD(TAG, "Dropped packet with bad CRC");
         }
-        vTaskDelay(pdMS_TO_TICKS(POLL_PERIOD_MS));
     }
+}
+
+static int cmd_lora(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "poll") == 0) {
+        sx127x_set_polling(true);
+        printf("LORA polling=1 (DIO0 ignored until 'lora irq' or reboot)\n");
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "irq") == 0) {
+        sx127x_set_polling(false);
+        printf("LORA polling=%d\n", sx127x_dio0_status() == SX127X_DIO0_OK ? 0 : 1);
+        return 0;
+    }
+    if (argc >= 2) {
+        printf("Usage: lora | lora poll | lora irq\n");
+        return 1;
+    }
+    static const char *const dio0_names[] = { "unused", "ok", "fault" };
+    sx127x_diag_t d;
+    sx127x_get_diag(&d);
+    printf("LORA role=%s inst=%u group=%u unit=%u freq=%lu sf=%d synced=%d rssi=%d snr=%d\n",
+           s_role == LORA_ROLE_MASTER ? "master" : "slave", s_inst, s_group, s_unit, (unsigned long)s_freq,
+           CONFIG_LORA_SF, lora_link_clock_synced(), s_last_rssi, s_last_snr);
+    printf("LORA sent beacon=%lu scene=%lu status_req=%lu status=%lu tx_fail=%lu\n",
+           (unsigned long)s_stats.sent[TYPE_BEACON], (unsigned long)s_stats.sent[TYPE_SCENE],
+           (unsigned long)s_stats.sent[TYPE_STATUS_REQ], (unsigned long)s_stats.sent[TYPE_STATUS],
+           (unsigned long)s_stats.tx_fail);
+    printf("LORA received accepted=%lu rej_short=%lu rej_mic=%lu rej_header=%lu repeats=%lu\n",
+           (unsigned long)s_stats.accepted, (unsigned long)s_stats.rej_short, (unsigned long)s_stats.rej_mic,
+           (unsigned long)s_stats.rej_header, (unsigned long)s_stats.rej_replay);
+    printf("LORA radio tx_ok=%lu tx_timeout=%lu rx_ok=%lu rx_crc=%lu resets=%lu\n",
+           (unsigned long)d.tx_ok, (unsigned long)d.tx_timeout, (unsigned long)d.rx_ok, (unsigned long)d.rx_crc,
+           (unsigned long)d.radio_resets);
+    printf("LORA dio0 test=%s polling=%d edges=%lu level=%d\n",
+           dio0_names[d.dio0 <= SX127X_DIO0_FAULT ? d.dio0 : 0], d.polling, (unsigned long)d.dio0_edges, d.dio0_level);
+    printf("LORA regs opmode=0x%02x irqflags=0x%02x diomap1=0x%02x\n", d.op_mode, d.irq_flags, d.dio_mapping1);
+    return 0;
 }
 
 esp_err_t lora_link_init(lora_role_t role, uint16_t inst, uint16_t group, uint8_t unit,
@@ -390,6 +489,12 @@ esp_err_t lora_link_init(lora_role_t role, uint16_t inst, uint16_t group, uint8_
     s_queue = xQueueCreate(8, sizeof(qitem_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
     s_started = true;
+    const esp_console_cmd_t lora_cmd = {
+        .command = "lora",
+        .help = "LoRa link diagnostics: lora | lora poll (ignore DIO0) | lora irq (use DIO0 again)",
+        .func = cmd_lora,
+    };
+    esp_console_cmd_register(&lora_cmd);
     if (xTaskCreate(link_task, "lora_link", 6144, NULL, 6, NULL) != pdPASS) return ESP_ERR_NO_MEM;
     ESP_LOGI(TAG, "%s of %u/G%02u on %lu Hz (ch %lu), SF%d BW%d",
              role == LORA_ROLE_MASTER ? "Master" : "Slave", inst, group,
@@ -397,20 +502,26 @@ esp_err_t lora_link_init(lora_role_t role, uint16_t inst, uint16_t group, uint8_
     return ESP_OK;
 }
 
+static esp_err_t enqueue(const qitem_t *item) {
+    if (xQueueSend(s_queue, item, pdMS_TO_TICKS(50)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    sx127x_wake(); /* the link task may be asleep in sx127x_receive() */
+    return ESP_OK;
+}
+
 esp_err_t lora_link_send_scene(const lora_scene_t *scene) {
     if (!s_queue || !scene || s_role != LORA_ROLE_MASTER) return ESP_ERR_INVALID_STATE;
     qitem_t item = { .type = Q_SCENE, .scene = *scene };
-    return xQueueSend(s_queue, &item, pdMS_TO_TICKS(50)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return enqueue(&item);
 }
 
 esp_err_t lora_link_request_status(uint8_t unit) {
     if (!s_queue || s_role != LORA_ROLE_MASTER) return ESP_ERR_INVALID_STATE;
     qitem_t item = { .type = Q_STATUS, .unit = unit };
-    return xQueueSend(s_queue, &item, pdMS_TO_TICKS(50)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return enqueue(&item);
 }
 
 esp_err_t lora_link_request_rollcall(void) {
     if (!s_queue || s_role != LORA_ROLE_MASTER) return ESP_ERR_INVALID_STATE;
     qitem_t item = { .type = Q_ROLLCALL };
-    return xQueueSend(s_queue, &item, pdMS_TO_TICKS(50)) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+    return enqueue(&item);
 }

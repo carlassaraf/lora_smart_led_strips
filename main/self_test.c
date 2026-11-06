@@ -28,6 +28,24 @@ static bool check_radio(char *detail, size_t len) {
   return v == SX127X_EXPECTED_VERSION;
 }
 
+static bool check_dio0(char *detail, size_t len) {
+  if (!sx127x_present()) {
+    snprintf(detail, len, "not tested (no radio)");
+    return false;
+  }
+  switch (sx127x_dio0_status()) {
+    case SX127X_DIO0_OK:
+      snprintf(detail, len, "gpio=%d interrupts", CONFIG_SX127X_PIN_DIO0);
+      return true;
+    case SX127X_DIO0_UNUSED:
+      snprintf(detail, len, "not configured (polling)");
+      return true;
+    default:
+      snprintf(detail, len, "no interrupt on gpio=%d (check the DIO0 wire); polling instead", CONFIG_SX127X_PIN_DIO0);
+      return false;
+  }
+}
+
 static bool check_frames(char *detail, size_t len) {
   snprintf(detail, len, "count=%u version=%lu crc=%08lx slot=%u", frame_partition_frame_count(),
            (unsigned long)frame_partition_version(), (unsigned long)frame_partition_crc(),
@@ -91,6 +109,7 @@ static bool check_modem(char *detail, size_t len) {
 
 void self_test_register(void) {
   identity_register_check("radio", check_radio);
+  identity_register_check("dio0", check_dio0);
   identity_register_check("frames", check_frames);
   identity_register_check("modem", check_modem);
 }
