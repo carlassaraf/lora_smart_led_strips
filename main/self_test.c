@@ -16,10 +16,13 @@
 #include "cellular.h"
 #include "sdkconfig.h"
 #include "driver/uart.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define MASTER_MODEM_WAIT_MS 30000
+/* The master's modem first answers once cellular reaches its connect step,
+ * after the boot GNSS/SMS sequence: ~45 s after power-up on the bench. */
+#define MASTER_MODEM_DEADLINE_MS 90000 /* since boot */
 #define PROBE_UART           UART_NUM_1
 
 static bool check_radio(char *detail, size_t len) {
@@ -86,11 +89,11 @@ static bool check_modem(char *detail, size_t len) {
   switch (identity_role()) {
     case IDENTITY_ROLE_MASTER: {
       /* cellular owns the UART; wait for it to report the modem answered. */
-      for (int waited = 0; !cellular_modem_seen() && waited < MASTER_MODEM_WAIT_MS; waited += 500) {
+      while (!cellular_modem_seen() && esp_timer_get_time() / 1000 < MASTER_MODEM_DEADLINE_MS) {
         vTaskDelay(pdMS_TO_TICKS(500));
       }
       bool seen = cellular_modem_seen();
-      snprintf(detail, len, seen ? "answered imei=%s" : "no answer in 30 s (master needs a working A7670)",
+      snprintf(detail, len, seen ? "answered imei=%s" : "no answer within 90 s of boot (master needs a working A7670)",
                cellular_imei());
       return seen;
     }
