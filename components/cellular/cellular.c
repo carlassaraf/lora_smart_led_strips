@@ -102,12 +102,13 @@ static uint8_t                  s_reset_cycles = 0;
  *  of consecutive failures -- guards against re-posting it on every single
  *  TEARDOWN cycle while stuck retrying past CELLULAR_LOST_EVENT_THRESHOLD. */
 static bool                     s_lost_posted  = false;
-/** Gates the "MQTT connected" SMS to once per "online session" -- set true
- *  once it's actually been sent (see notify_connected_if_pending()), reset
- *  to false whenever CELLULAR_EVENT_LOST is posted so the *next* connect
- *  (first time or a recovery -- both look the same from here) sends it
- *  again. */
-static bool                     s_connected_notified = false;
+/** Gates the "MQTT connected" SMS to once per recovery -- set true once
+ *  it's actually been sent (see notify_connected_if_pending()), reset to
+ *  false whenever CELLULAR_EVENT_LOST is posted so the next connect sends
+ *  it. Starts true: at boot, "Device booted up" (sent before dialing, see
+ *  run_boot_sequence()) is the notification. Sending this one right after
+ *  the first connect cost a forced reconnect on every boot. */
+static bool                     s_connected_notified = true;
 /** Bounds notify_connected_if_pending()'s retries -- every attempt forces a
  *  reconnect regardless of whether the SMS itself actually sent (see its doc
  *  comment), so retrying forever would turn a slow/flaky send into an
@@ -119,6 +120,10 @@ static uint8_t                  s_connected_notify_attempts = 0;
  *  ~20-40 s to boot after power-up; until it answers, GNSS power-on and SMS
  *  sends only time out (and GNSS isn't retried). */
 #define MODEM_READY_TIMEOUT_MS 90000
+
+/** How long the boot SMS waits for network registration before dialing data. */
+#define BOOT_SMS_REG_WAIT_MS 30000
+#define BOOT_SMS_ATTEMPTS    3
 /** Set right before deliberately suspending an active DATA session (SMS
  *  check/notification via a COMMAND-mode round trip) -- doing that always
  *  kills the live MQTT/PPP session underneath, so SV_TEARDOWN checks this to
@@ -744,18 +749,6 @@ static bool send_boot_notification_now(void) {
 #endif
 }
 
-/**
- * @brief Sends the one-time "Device booted up" notification.
- * @note The single place both of s_boot_notified's callers (run_boot_sequence(),
- *       via SV_CONNECT's free window, and notify_connected_if_pending()) go
- *       through, so they share one retry-until-success attempt instead of
- *       racing into two sends of the same one-shot message.
- */
-static void attempt_boot_notification(void) {
-    if (s_boot_notified) return;
-    s_boot_notified = send_boot_notification_now();
-}
-
 /** @brief Registered on the network (home or roaming): SMS can go out. */
 static bool modem_registered(void) {
     int reg = -1;
@@ -775,6 +768,15 @@ static bool wait_modem_ready(void) {
             ESP_LOGI(TAG, "Modem answered AT after %lld ms", (long long)((esp_timer_get_time() - start) / 1000));
             return true;
         }
+        /* After a reset of the ESP32 alone (reboot, flashing) the modem keeps
+         * its power and is still in the last session's PPP data mode, where
+         * it ignores AT. Detection probes for that (LCP echo) and, if found,
+         * switching to COMMAND mode leaves it properly. On a cold power-up
+         * nothing answers yet and this just fails. */
+        if (esp_modem_set_mode(s_dce, ESP_MODEM_MODE_DETECT) == ESP_OK &&
+            esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND) == ESP_OK) {
+            ESP_LOGI(TAG, "Modem was still in data mode from before the reset: switched it back to command mode");
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
     ESP_LOGW(TAG, "Modem didn't answer AT within %d s; carrying on", MODEM_READY_TIMEOUT_MS / 1000);
@@ -785,17 +787,16 @@ static bool wait_modem_ready(void) {
  * @brief Runs (one step per call) the boot-time GPS fix attempt, entirely
  *        within SV_CONNECT's free COMMAND-mode window before data ever
  *        dials (GNSS is only queryable there -- see acquire_boot_gps()).
- *        Makes a best-effort attempt to send the "Device booted up" SMS the
- *        moment the GPS side resolves, but -- unlike GPS itself -- never
- *        holds up dialing data on the *send* succeeding.
- * @note Only the GPS fix/timeout is worth blocking the dial for here: it's
- *       the one thing that can only happen in this COMMAND-mode window.
- *       Whether the SMS actually got out has nothing to do with whether the
- *       data connection should proceed, and a SIM with no SMS service (or a
- *       modem not registered yet) shouldn't cost the device extra offline
- *       time on top of the GPS wait -- notify_connected_if_pending() already
- *       retries the send every ~5s once MQTT is up (see
- *       attempt_boot_notification()), same as before GPS existed.
+ *        Then sends the "Device booted up" SMS, once the modem is
+ *        registered, but never holds up dialing data on the *send*
+ *        succeeding.
+ * @note This COMMAND-mode window is the only free place to send it: once
+ *       data is up, sending an SMS means suspending PPP, which kills the
+ *       MQTT session. So it waits here for network registration (up to
+ *       BOOT_SMS_REG_WAIT_MS; data needs registration anyway, so this
+ *       rarely costs anything) and retries a failed send a few times
+ *       instead of after MQTT connects. If it still fails, the next
+ *       SV_CONNECT pass (any later reconnect) tries again.
  * @return true once SV_CONNECT is clear to dial data: the GPS side has
  *         resolved (fix acquired, or CELLULAR_GPS_FIX_TIMEOUT_MS elapsed).
  */
@@ -805,10 +806,21 @@ static bool run_boot_sequence(void) {
     acquire_boot_gps();
     if (!s_boot_gps_done) return false; /* still polling for a fix */
 
-    /* Not registered yet: sending would only time out (~5 s per number).
-     * Retried on the next SV_CONNECT pass, and once MQTT is up. */
-    if (!modem_registered()) return true;
-    s_boot_notified = send_boot_notification_now(); /* best-effort; retried later if this fails */
+    /* Unregistered, a send only times out (~5 s per number). */
+    for (int waited = 0; !modem_registered() && waited < BOOT_SMS_REG_WAIT_MS; waited += 1000) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (!modem_registered()) {
+        ESP_LOGW(TAG, "Not registered on the network yet: boot SMS deferred to the next reconnect");
+        return true;
+    }
+    /* SMS readiness has been seen to lag registration on a slow cold start:
+     * a few spaced attempts, then give up until the next pass. */
+    for (int i = 0; i < BOOT_SMS_ATTEMPTS && !s_boot_notified; ++i) {
+        if (i > 0) vTaskDelay(pdMS_TO_TICKS(5000));
+        s_boot_notified = send_boot_notification_now();
+    }
+    if (!s_boot_notified) ESP_LOGW(TAG, "Boot SMS not sent; retrying on the next reconnect");
     return true;
 }
 
@@ -969,15 +981,13 @@ static void check_sms(void) {
 }
 
 /**
- * @brief Sends the "MQTT connected" SMS once per online session (see
- *        s_connected_notified), briefly suspending the just-established data
- *        session to do so, since a notification can only be sent with the
- *        UART in COMMAND mode.
+ * @brief Sends the "MQTT connected" SMS after a recovery from a real loss
+ *        (see s_connected_notified; not at boot), briefly suspending the
+ *        just-established data session to do so, since a notification can
+ *        only be sent with the UART in COMMAND mode.
  * @note Called from supervisor_task() (::SV_MQTT), right after the
  *       subscribe-ack succeeds -- "as close as possible" to actually
- *       connecting, whether this is the very first connect after boot or a
- *       recovery (both look identical from here, and both get the
- *       notification). That mode switch always kills the MQTT session it
+ *       connecting. That mode switch always kills the MQTT session it
  *       just established (a PPP LCP/IPCP renegotiation doesn't leave
  *       esp-mqtt's TCP socket alive underneath, even when it gets the same
  *       IP straight back) -- so rather than gamble on detecting whether it
@@ -993,8 +1003,8 @@ static void check_sms(void) {
  *       retry-until-success pattern as s_boot_notified.
  */
 static void notify_connected_if_pending(void) {
-    if (s_boot_notified && s_connected_notified) {
-        /* Nothing left pending -- the common case once both have gone out. */
+    if (s_connected_notified) {
+        /* Nothing pending -- always the case at boot (see s_connected_notified). */
         return;
     }
     if (s_connected_notify_attempts >= CONNECTED_NOTIFY_MAX_ATTEMPTS) {
@@ -1014,18 +1024,7 @@ static void notify_connected_if_pending(void) {
         ESP_LOGW(TAG, "Connected notification: couldn't suspend data mode, skipping");
         return;
     }
-    /* Try whichever of the two is still pending -- both share this one
-     * disruptive COMMAND-mode window/reconnect rather than each separately
-     * justifying their own, so this function keeps getting called (up to
-     * CONNECTED_NOTIFY_MAX_ATTEMPTS total) for as long as *either* is still
-     * missing, not just "MQTT connected" specifically (see the top-of-function
-     * check above -- fixed from an earlier version that stopped retrying
-     * entirely the moment s_connected_notified went true, even if
-     * s_boot_notified never had). */
-    attempt_boot_notification();
-    if (!s_connected_notified) {
-        s_connected_notified = notify_numbers("MQTT connected");
-    }
+    s_connected_notified = notify_numbers("MQTT connected");
 
     s_deliberate_suspend = true;
     xEventGroupClearBits(s_events, BIT_PPP_GOT_IP | BIT_PPP_LOST_IP | BIT_MQTT_LOST);
@@ -1211,13 +1210,13 @@ static void supervisor_task(void *arg) {
 
             notify_connected_if_pending();
 
-            /* If either "Device booted up" or "MQTT connected" hasn't
-             * actually gone out yet, don't just silently skip it for this
-             * entire online session -- keep retrying every 5s until both
-             * succeed or CONNECTED_NOTIFY_MAX_ATTEMPTS is reached, still
-             * watching for a real disconnect throughout. */
+            /* After a recovery, if "MQTT connected" hasn't actually gone out
+             * yet, keep retrying every 5s until it does or
+             * CONNECTED_NOTIFY_MAX_ATTEMPTS is reached, still watching for a
+             * real disconnect throughout. (Never at boot: see
+             * s_connected_notified.) */
             bool torn_down = false;
-            while (!(s_boot_notified && s_connected_notified) && s_connected_notify_attempts < CONNECTED_NOTIFY_MAX_ATTEMPTS) {
+            while (!s_connected_notified && s_connected_notify_attempts < CONNECTED_NOTIFY_MAX_ATTEMPTS) {
                 EventBits_t bits = xEventGroupWaitBits(s_events, BIT_MQTT_LOST | BIT_PPP_LOST_IP | BIT_SNTP_SYNCED,
                                                         pdFALSE, pdFALSE, pdMS_TO_TICKS(5000));
                 if (bits & (BIT_MQTT_LOST | BIT_PPP_LOST_IP)) {

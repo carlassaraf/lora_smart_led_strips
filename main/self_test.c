@@ -20,8 +20,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-/* The master's modem first answers once cellular reaches its connect step,
- * after the boot GNSS/SMS sequence: ~45 s after power-up on the bench. */
+/* cellular marks the modem as seen when it answers AT: a few seconds after
+ * an ESP32-only reset (it takes the modem out of a stale data mode), or
+ * ~20-40 s after a cold power-up while the A7670 boots. */
 #define MASTER_MODEM_DEADLINE_MS 90000 /* since boot */
 #define PROBE_UART           UART_NUM_1
 

@@ -97,7 +97,7 @@ regardless of which internal task triggered it.
 | State | Does | Advances to `CONNECT`/`MQTT` when | Falls back to `TEARDOWN`/`CREATE_DCE` when |
 |---|---|---|---|
 | `SV_CREATE_DCE` | Builds the PPP netif + DTE/DCE (`esp_modem_new_dev`, SIM7600 personality); disables modem command echo | DCE created → `SV_CONNECT` | Either call fails → log, delay 5s, retry |
-| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); runs the boot sequence (GPS fix, then a best-effort "Device booted up" SMS send, §3.6.2) and sends any pending giving-up SMS notification; parks here (holding off dialing data) only until the GPS side resolves — the SMS send itself is never a reason to keep waiting; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
+| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); runs the boot sequence (GPS fix, then the "Device booted up" SMS once registered, §3.6.2) and sends any pending giving-up SMS notification; parks here (holding off dialing data) only until the GPS side resolves; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
 | `SV_MQTT` | Starts esp-mqtt; waits (bounded) for the subscribe ack; sends a pending "connection restored" notification if one is armed; blocks **indefinitely** until the connection is actually lost | (stays here — `READY`/`MQTT_DATA` are posted from `mqtt_event_handler` without a state change) | `start_mqtt()` failing, no subscribe ack in time, `BIT_MQTT_LOST`, or `BIT_PPP_LOST_IP` → `SV_TEARDOWN` |
 | `SV_TEARDOWN` | Stops MQTT, back to `COMMAND` mode. If this teardown was self-inflicted (§3.7), retries immediately without counting it as a failure. Otherwise increments the failure counter, decides retry-vs-reset (§3.4) | n/a | `s_failures < CELLULAR_RECONNECT_MAX_ATTEMPTS` → retry `SV_CONNECT` (3s delay). Otherwise reset the modem and → `SV_CREATE_DCE` |
 
@@ -213,57 +213,35 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 
 | Event | Text | Sent from | Notes |
 |---|---|---|---|
-| Boot | `Device booted up. FW v<version>. Location: https://maps.google.com/?q=<lat>,<lon>` (or `...GPS: unavailable` / `...GPS: timed out`, or just `Device booted up. FW v<version>.` with `CELLULAR_GPS_BOOT_ENABLE` off) | First `SV_CONNECT` pass(es), tried *before* `check_sms()` | See §3.6.2 — `SV_CONNECT` holds off dialing data until the GPS side resolves (fix, power-on failure, or timeout) only; the send itself is best-effort and retried later via `notify_connected_if_pending()` if it doesn't go out here. |
-| Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | Fires on **every** genuine connect — the first one after boot and every recovery look identical from here, both get it (`s_connected_notified`, reset to false only when `CELLULAR_EVENT_LOST` actually fires). "As close as possible" to actually connecting, at the cost of one extra deliberate PPP blip immediately after (§3.7) — sending it requires briefly leaving DATA mode. |
+| Boot | `Device booted up. FW v<version>. Location: https://maps.google.com/?q=<lat>,<lon>` (or `...GPS: unavailable` / `...GPS: timed out`, or just `Device booted up. FW v<version>.` with `CELLULAR_GPS_BOOT_ENABLE` off) | `SV_CONNECT`, before dialing data | See §3.6.2. Waits for network registration (up to 30 s) and tries up to 3 sends, 5 s apart. If it still fails, the next `SV_CONNECT` pass (any later reconnect) tries again. Never sent once data is up. |
+| Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | **Only after a recovery** from a real loss (`s_connected_notified` starts true, and is reset to false only when `CELLULAR_EVENT_LOST` fires). Costs one deliberate PPP blip right after (§3.7): sending it requires leaving DATA mode. |
 | Lost | `Connection lost` | `SV_TEARDOWN`, when `CELLULAR_EVENT_LOST` fires | Gated on `s_ever_connected` (§3.6.1) so it never fires for the initial post-boot connection attempts. |
-| Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Same retry-until-success pattern as the boot notification. |
+| Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Retried on every pass until it goes out. |
 
 Separately, `main.c` publishes `Connected and ready for commands` to the MQTT
-log topic on every `CELLULAR_EVENT_READY` (including the extra one caused by
-the "MQTT connected" SMS's self-inflicted reconnect) — cheap and always
-accurate, so it isn't gated by anything; this is the signal that it's safe to
-start sending MQTT commands.
+log topic on every `CELLULAR_EVENT_READY` — cheap and always accurate, so it
+isn't gated by anything; this is the signal that it's safe to start sending
+MQTT commands.
 
-**"MQTT connected" is not the authoritative "still connected right now"
-signal — `Connected and ready for commands` (MQTT) is.** Sending the SMS
-requires leaving DATA mode, which (§3.7/§10) always kills the session that
-was *just* established, whether the send itself succeeds or not — so the
-SMS really means "the broker acked our subscribe a moment ago," not "we're
-connected as you read this." The MQTT log line has none of this cost (no
-mode switch, just a publish on an already-live connection), which is why
-it's the one to trust for "is it actually up right now."
+**Why nothing is sent by SMS right after the first connect (since 2.1.5).**
+Sending an SMS requires leaving DATA mode, which (§3.7/§10) always kills the
+session that was *just* established. Up to 2.1.4 both the boot SMS and
+"MQTT connected" went out that way, so every boot's first MQTT session died
+~0.5 s after subscribing and the master reconnected ~10 s later. Now the
+boot SMS goes out in `SV_CONNECT`'s free COMMAND-mode window before dialing,
+and at boot it stands in for "MQTT connected". After a recovery,
+"MQTT connected" still costs one reconnect, up to `CONNECTED_NOTIFY_MAX_ATTEMPTS`
+(3) times if the send keeps failing.
 
-**`notify_connected_if_pending()` handles "Device booted up" and "MQTT
-connected" as a pair, not independently**, because both share the exact
-same cost: a forced reconnect, paid once per call regardless of which of
-the two (or both) actually gets sent that time. It's called once right
-after every successful subscribe, and keeps getting called again every 5s
-(from `SV_MQTT`) as long as **either** is still outstanding, up to
-`CONNECTED_NOTIFY_MAX_ATTEMPTS` (3) total forced reconnects — each attempt
-tries whichever of the two hasn't gone out yet. This went through two
-buggy intermediate designs worth knowing about, since the failure modes
-were subtle:
-
-1. Originally, "MQTT connected" unconditionally *waited* for
-   `s_boot_notified` to be true before attempting anything. Since this
-   function only ever fires once per connect, if the connection then just
-   stayed up (the common case), there was no "next connect" to retry
-   on — a boot notification that lost its race in `SV_CONNECT` (SMS-sending
-   readiness has been observed to lag behind data/PPP registration on a
-   slow cold start) could silently block "MQTT connected" for the rest of
-   the entire online session.
-2. The first fix removed that wait but only stopped retrying once
-   `s_connected_notified` went true — so if "MQTT connected" happened to
-   succeed on the very first attempt while "Device booted up" still hadn't,
-   the retry loop exited immediately and boot lost its one piggyback
-   chance at this shared budget, going quiet for the session too (a
-   regression observed on real hardware: neither SMS arriving at all).
-
-The current version's top-of-function/loop guards both check
-`s_boot_notified && s_connected_notified` (not just one), so the shared
-retry budget keeps being spent on whichever one is still missing. `Connected
-and ready for commands` (MQTT) is unaffected by any of this — it doesn't
-depend on either SMS.
+**Modem still in data mode after an ESP32-only reset.** `reboot`, flashing
+and a watchdog reset restart the ESP32 but not the modem, which is left in
+the previous session's PPP data mode and ignores AT. `SV_CREATE_DCE` waits
+for the modem to answer `AT` (up to 90 s); while it doesn't, it runs
+esp_modem's mode detection (`ESP_MODEM_MODE_DETECT`, an LCP echo probe) and,
+if the modem is found in data mode, switches it to COMMAND mode. Before
+2.1.5 nothing worked for ~2 minutes after such a reset (GNSS, SMS and the
+self-test's modem check all failed) until a failed `set_mode(DATA)` and the
+teardown after it happened to take the modem out of data mode.
 
 #### 3.6.1 Why "Connection lost" doesn't fire on every boot
 
