@@ -143,7 +143,7 @@ def flash(port: str, baud: int, fw_dir: str, identity_bin: str) -> bool:
     with open(os.path.join(fw_dir, "manifest.json")) as f:
         manifest = json.load(f)
     args = [sys.executable, "-m", "esptool", "--chip", "esp32", "--port", port, "--baud", str(baud),
-            "--before", "default_reset", "--after", "hard_reset", "write_flash", "--erase-all"]
+            "--before", "default-reset", "--after", "hard-reset", "write-flash", "--erase-all"]
     for offset, name in manifest["images"]:
         args += [offset, os.path.join(fw_dir, name)]
     args += [manifest["identity_offset"], identity_bin]
@@ -159,11 +159,11 @@ def flash(port: str, baud: int, fw_dir: str, identity_bin: str) -> bool:
     return True
 
 
-def run_check(port: str, timeout_s: int = 90) -> tuple[bool, dict, list[str]]:
+def run_check(port: str, timeout_s: int = 120) -> tuple[bool, dict, list[str]]:
     """Boot the unit, run `id show` and `id check`, parse the result."""
     info: dict = {}
     checks: list[str] = []
-    print("Probando la placa (puede tardar hasta un minuto y medio en el master)...")
+    print("Probando la placa (en el master puede tardar hasta dos minutos: espera al módem)...")
     with serial.Serial(port, 115200, timeout=0.2) as ser:
         ser.dtr = False
         ser.rts = False
