@@ -113,7 +113,7 @@ uppercase (SMS accepts any case).
 | `BLK` | Blink: on/off period in ms (`0` = off) | `0` … `3600000` | yes |
 | `ROT` | Step interval in ms for rotation, and for ping-pong, fill and strip-color speed (`0` = no rotation) | `0` … `3600000` | yes |
 | `INV` | Flip rotation direction, and which end fill starts from | none | yes |
-| `AUT` | Resume the automatic loop. Also exits ping-pong, strip-color and fill | none | — |
+| `AUT` | Start or resume the automatic loop. Also exits ping-pong, strip-color and fill | none | — |
 | `CLR` | Undo: restore the scene from before the last `FRM`, `PPG` or `FIL` (one level) | none | — |
 | `PPG` | Ping-pong mode: a 1-pixel ball bouncing end to end | `0` / `1` | yes (`1`) |
 | `PPC` | Ball color (also the fill color) | `RRGGBB` hex | no |
@@ -132,12 +132,14 @@ Notes:
   They don't restart the loop; use `AUT` for that.
 - **Default speeds.** When `ROT` is `0`, ping-pong steps every 100 ms, fill
   every 200 ms and strip-color every 1000 ms.
+- **At boot** (version 0, before any order) every unit shows frame 3 with
+  brightness 70 and `ROT` 100, and the loop **off**, as if `FRM3` had been
+  sent (since firmware 2.1.0; before that the loop ran from boot). Send
+  `AUT` to start the loop.
 - **The loop** switches every 120 s to a pseudo-random frame. Frame 21 is
   never picked, and every unit of the installation picks the same frame.
-  Before any order (version 0) it runs from frame 3 with brightness 70 and
-  `ROT` 100. `AUT` restarts it from the frame showing now and keeps the
-  current brightness, blink and `ROT`, so send `BRI70` and `ROT100` with
-  `AUT` to get the original look back.
+  `AUT` starts it from the frame showing now and keeps the current
+  brightness, blink and `ROT`.
 - **`CLR`** fails (`Rejected CLR: no previous scenario to restore`) if
   nothing was saved, or if the saved scene was already restored. `SCR`
   doesn't save a scene for undo.

@@ -116,7 +116,11 @@ A unit that stops answering roll calls is published as
 
 The display settings (frame, brightness, mode…) are no longer in the status:
 they're the same on every unit by construction. The backend already knows
-them from the orders it sent (`device_state.record_sent()` logic). After an
+them from the orders it sent (`device_state.record_sent()` logic). Its
+starting point is version 0: since firmware 2.1.0 every unit boots showing
+**frame 3, brightness 70, rotation 100 ms, automatic loop off** (as if `FRM3`
+had been sent); the loop only runs after an `AUT`. So the UI's initial state
+is "manual, frame 3", not "automatic". After an
 SMS-originated order, the master's log line on `<p>/<inst>/log` says which
 order was applied.
 
