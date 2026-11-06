@@ -46,7 +46,7 @@ _Static_assert(sizeof(frame_state_t) == 103, "frame_state_t is a wire format: ke
 #define LOOP_SWITCH_MS             120000U
 #define LOOP_EXCLUDE_FRAME         21U
 #define LOOP_DEFAULT_BRIGHTNESS    70U
-#define CONNECT_FIRST_FRAME        3U
+#define BOOT_FRAME                 3U
 #define DISCONNECTED_FALLBACK_MS   60000U
 #define RENDER_TICK_MS             100U
 #define CMD_MAX_INTERVAL_MS        3600000U
@@ -282,15 +282,16 @@ static void rebase(frame_state_t *st, int64_t at) {
 static void default_state(frame_state_t *st) {
   memset(st, 0, sizeof(*st));
   frame_scene_t *s = &st->cur;
-  /* Version 0: the loop from CONNECT_FIRST_FRAME, anchored at clock 0, so
-   * every unit of an installation shows the same loop before any order. */
+  /* Version 0: BOOT_FRAME with the loop off (as if FRM3 had been sent;
+   * rotation stays on), anchored at clock 0, so every unit of an
+   * installation shows the same thing before any order. AUT starts the loop. */
   s->t0_ms = 0;
-  s->frame_num = CONNECT_FIRST_FRAME;
+  s->frame_num = BOOT_FRAME;
   s->brightness = LOOP_DEFAULT_BRIGHTNESS;
   s->rotate_ms = LOOP_ROTATE_MS;
   s->rotate_dir = 1;
   s->pingpong_dir0 = 1;
-  s->flags = FRAME_SCENE_LOOP;
+  s->flags = 0;
   s->ball_color = 0xFFFFFFU;
   s->bg_color = 0x000000U;
   s->stripcolor[0] = 0xFF0000U;

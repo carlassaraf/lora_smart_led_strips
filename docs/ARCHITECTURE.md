@@ -549,7 +549,9 @@ mode, `OUT`'s commanded on/off.
 A single `frame_t` (`s_current_frame`) plus independent overlay/loop state,
 all owned exclusively by `frame_mngr_task` (no locking needed):
 
-- **Background loop** (`s_loop_enabled`, default **on**): picks a new random
+- **Background loop** (`s_loop_enabled`, default **on** in 1.x; since 2.1.0
+  units boot showing frame 3 with the loop **off**, as if `FRM3` had been
+  sent, and `AUT` starts it): picks a new random
   frame (excluding a hardcoded frame) every 120s (`LOOP_SWITCH_MS`). Runs
   regardless of link connectivity. Paused by any of `FRM`/`BRI`/`BLK`/`ROT`/`INV`; resumed by
   `AUT` — which continues from whatever frame/brightness/blink/rotation a
@@ -1158,7 +1160,7 @@ from the field, fixing a flashing mistake. Nothing in normal operation
 depends on it.
 
 **Unprovisioned board** (empty `identity`): runs standalone like today's
-firmware (loop, no LoRa, no cellular), logs that it's unprovisioned, and
+firmware (frame 3, no LoRa, no cellular), logs that it's unprovisioned, and
 waits for `id set`.
 
 #### 12.3.3 Secrets

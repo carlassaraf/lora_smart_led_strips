@@ -2,8 +2,8 @@
  * @file main.c
  * @brief Wires one unit of an installation together (docs/ARCHITECTURE.md §12).
  *
- * - **Unprovisioned** (empty identity): runs standalone -- the default loop
- *   on its own uptime clock, no radio, no cellular -- and waits for `id set`.
+ * - **Unprovisioned** (empty identity): runs standalone -- the default scene
+ *   (frame 3, no loop) on its own uptime clock, no radio, no cellular -- and waits for `id set`.
  * - **Master** (unit 0): receives numbered orders over MQTT, executes them
  *   with frame_mngr, sends the resulting scene to its slaves over LoRa and
  *   publishes it retained; publishes every unit's status as JSON.
