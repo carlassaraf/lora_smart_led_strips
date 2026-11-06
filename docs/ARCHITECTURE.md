@@ -1424,8 +1424,19 @@ comes first, and decides whether it's needed (§12.15).
 **GPIO2 — only matters for USB flashing.** A normal boot ignores GPIO2.
 Download mode (what `esptool` uses) needs GPIO2 low or floating while
 GPIO0 is low. Firmware side: the driver drives GPIO2 low for ≥100 µs to
-reset the radio, then **releases it to input (high-Z)**, never driving it
-high (Semtech's recommendation for NRESET anyway). Hardware side: if the
+reset the radio, then **releases it to an input with the ESP32's weak
+pull-up**, never driving it high (Semtech's recommendation for NRESET
+anyway). Since 2.1.4 the pull-up replaces high-Z: a floating NRESET picked
+up noise and reset the radio on the bench. It can't affect download mode,
+because a chip reset clears it.
+
+**Radio resets at runtime.** On the bench the RFM95 lost its configuration
+during operation (master: during modem activity; one slave: continuously).
+A reset radio is back in FSK with default registers and would transmit on
+434 MHz through the unwired RFO pin without any error. `sx127x` checks
+`RegPaConfig` and the LoRa bit before every TX, before entering RX and on
+every RX wake-up; on a mismatch it pulses NRESET, reconfigures, and checks
+the settings stuck. `lora` reports `resets` and `restore_failures`. Hardware side: if the
 RFM95 pulls its NRESET line high strongly enough, `esptool` fails to
 connect with a "wrong boot mode" error. Check it once on the bench with
 the radio fitted (§12.15). If it fails, flash with the radio

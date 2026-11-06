@@ -96,6 +96,8 @@ static uint32_t s_tx_ok, s_tx_timeout, s_rx_ok, s_rx_crc;
  * means the radio reset (brownout, NRESET glitch) and lost its settings. */
 static uint8_t s_pa_config;
 static uint32_t s_radio_resets;
+static uint32_t s_restore_failures; /**< Reconfigured, but the settings didn't stick */
+static int64_t s_reset_logged_us;   /**< Rate limit for the warning (every 10 s at most) */
 
 /** @brief True when waits can rely on DIO0 edges. */
 static bool use_dio0(void) {
@@ -163,15 +165,18 @@ static esp_err_t set_mode_unlocked(uint8_t mode) {
     return write_reg_unlocked(REG_OP_MODE, MODE_LONG_RANGE | mode);
 }
 
-/** @brief Pulse NRESET low, then release it to high-Z (never drive it high:
- *         GPIO2 is a strapping pin, see docs/ARCHITECTURE.md §12.7). */
+/** @brief Pulse NRESET low, then release it to an input with the ESP32's
+ *         weak pull-up: never driven high (GPIO2 is a strapping pin, see
+ *         docs/ARCHITECTURE.md §12.7), but not left floating either, where
+ *         noise can reset the radio. A chip reset clears the pull-up, so it
+ *         doesn't get in the way of download mode. */
 static void hw_reset(void) {
     gpio_reset_pin(CONFIG_SX127X_PIN_RESET);
     gpio_set_direction(CONFIG_SX127X_PIN_RESET, GPIO_MODE_OUTPUT);
     gpio_set_level(CONFIG_SX127X_PIN_RESET, 0);
     esp_rom_delay_us(200);
     gpio_set_direction(CONFIG_SX127X_PIN_RESET, GPIO_MODE_INPUT);
-    gpio_set_pull_mode(CONFIG_SX127X_PIN_RESET, GPIO_FLOATING);
+    gpio_set_pull_mode(CONFIG_SX127X_PIN_RESET, GPIO_PULLUP_ONLY);
     vTaskDelay(pdMS_TO_TICKS(10));
 }
 
@@ -370,6 +375,7 @@ void sx127x_get_diag(sx127x_diag_t *out) {
     out->rx_ok = s_rx_ok;
     out->rx_crc = s_rx_crc;
     out->radio_resets = s_radio_resets;
+    out->restore_failures = s_restore_failures;
     read_reg_unlocked(REG_OP_MODE, &out->op_mode);
     read_reg_unlocked(REG_IRQ_FLAGS, &out->irq_flags);
     read_reg_unlocked(REG_DIO_MAPPING_1, &out->dio_mapping1);
@@ -448,11 +454,32 @@ static bool restore_if_reset_unlocked(void) {
     uint8_t op = 0, pa = 0;
     if (read_reg_unlocked(REG_OP_MODE, &op) != ESP_OK || read_reg_unlocked(REG_PA_CONFIG, &pa) != ESP_OK) return false;
     if ((op & MODE_LONG_RANGE) && pa == s_pa_config) return false;
+
+    /* A brownout can leave the chip half reset (seen: LoRa RX mode kept but
+     * RegPaConfig back to default), so start over the way boot does. */
     s_radio_resets++;
-    ESP_LOGW(TAG, "Radio lost its configuration (RegOpMode=0x%02x RegPaConfig=0x%02x, expected 0x%02x): "
-             "it reset (supply dip?). Reconfigured (%lu so far)",
-             op, pa, s_pa_config, (unsigned long)s_radio_resets);
+    hw_reset();
     apply_config_unlocked(&s_cfg);
+    uint8_t op2 = 0, pa2 = 0;
+    read_reg_unlocked(REG_OP_MODE, &op2);
+    read_reg_unlocked(REG_PA_CONFIG, &pa2);
+    bool ok = (op2 & MODE_LONG_RANGE) && pa2 == s_pa_config;
+    if (!ok) s_restore_failures++;
+
+    int64_t now = esp_timer_get_time();
+    if (s_reset_logged_us == 0 || now - s_reset_logged_us >= 10000000) {
+        s_reset_logged_us = now;
+        if (ok) {
+            ESP_LOGW(TAG, "Radio had lost its configuration (RegOpMode=0x%02x RegPaConfig=0x%02x, expected 0x%02x): "
+                     "reset and reconfigured (%lu times so far; supply dip?)",
+                     op, pa, s_pa_config, (unsigned long)s_radio_resets);
+        } else {
+            ESP_LOGE(TAG, "Radio doesn't keep its configuration even after a reset (reads RegOpMode=0x%02x "
+                     "RegPaConfig=0x%02x right after writing it): hardware - check its supply, NRESET (GPIO2) "
+                     "and SPI wiring (%lu failed restores so far)",
+                     op2, pa2, (unsigned long)s_restore_failures);
+        }
+    }
     return true;
 }
 

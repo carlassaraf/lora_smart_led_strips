@@ -447,9 +447,9 @@ static int cmd_lora(int argc, char **argv) {
     printf("LORA received accepted=%lu rej_short=%lu rej_mic=%lu rej_header=%lu repeats=%lu\n",
            (unsigned long)s_stats.accepted, (unsigned long)s_stats.rej_short, (unsigned long)s_stats.rej_mic,
            (unsigned long)s_stats.rej_header, (unsigned long)s_stats.rej_replay);
-    printf("LORA radio tx_ok=%lu tx_timeout=%lu rx_ok=%lu rx_crc=%lu resets=%lu\n",
+    printf("LORA radio tx_ok=%lu tx_timeout=%lu rx_ok=%lu rx_crc=%lu resets=%lu restore_failures=%lu\n",
            (unsigned long)d.tx_ok, (unsigned long)d.tx_timeout, (unsigned long)d.rx_ok, (unsigned long)d.rx_crc,
-           (unsigned long)d.radio_resets);
+           (unsigned long)d.radio_resets, (unsigned long)d.restore_failures);
     printf("LORA dio0 test=%s polling=%d edges=%lu level=%d\n",
            dio0_names[d.dio0 <= SX127X_DIO0_FAULT ? d.dio0 : 0], d.polling, (unsigned long)d.dio0_edges, d.dio0_level);
     printf("LORA regs opmode=0x%02x irqflags=0x%02x diomap1=0x%02x\n", d.op_mode, d.irq_flags, d.dio_mapping1);

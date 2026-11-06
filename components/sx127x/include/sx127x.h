@@ -76,6 +76,7 @@ typedef struct {
     uint32_t rx_crc;       /**< Packets dropped for a bad CRC */
     uint32_t dio0_edges;   /**< Rising edges seen on DIO0 since boot */
     uint32_t radio_resets; /**< Times the radio was found reset (lost config) and reconfigured */
+    uint32_t restore_failures; /**< Of those, how many times the config didn't stick (hardware) */
     int      dio0_level;   /**< DIO0 pin level now (-1: not configured) */
     sx127x_dio0_t dio0;    /**< Boot test result */
     bool     polling;      /**< Polling RegIrqFlags now (no working DIO0, or sx127x_set_polling) */
