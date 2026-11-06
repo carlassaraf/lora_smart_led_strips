@@ -31,7 +31,7 @@ Las 5 unidades de la prueba son:
 
 ## 2. Qué necesitás
 
-- Una computadora (Windows o Mac) con conexión a Internet.
+- Una computadora (Windows, Mac o una Raspberry Pi) con conexión a Internet.
 - La carpeta `columna-<versión>` que te pasó el responsable (viene en un `.zip`).
 - Un cable USB de datos (no solo de carga) para conectar las placas.
 - Las 5 unidades **armadas completas**: con su módulo de radio y su antena, y la
@@ -76,6 +76,31 @@ Esperá a que termine. Si al final dice "Successfully installed", está listo.
 
 > **En toda esta guía:** donde dice `python3`, en **Windows** escribí `py`.
 > Por ejemplo, `python3 flash_unit.py` en Windows es `py flash_unit.py`.
+
+### 3.5 Si usás una Raspberry Pi (en lugar de los pasos 3.1 a 3.4)
+
+La Raspberry ya trae Python. En una terminal de la Raspberry, copiá estos
+comandos de a uno (el responsable te pasa el link del paquete):
+
+```
+cd ~
+curl -L -o columna.zip <LINK-DEL-PAQUETE>
+unzip -o columna.zip
+cd columna-<versión>
+python3 -m venv venv
+. venv/bin/activate
+pip install -r requirements.txt
+```
+
+Cada vez que abras una terminal nueva, antes de usar los programas escribí:
+
+```
+cd ~/columna-<versión>
+. venv/bin/activate
+```
+
+Si al grabar dice que no tiene permiso para usar el puerto USB, escribí
+`sudo usermod -aG dialout $USER`, reiniciá la Raspberry y volvé a intentar.
 
 ---
 
@@ -134,6 +159,7 @@ Cuando la prueba termina, verás líneas como estas:
 ```
 CHECK identity=OK 1/G01/U00
 CHECK radio=OK version=0x12
+CHECK dio0=OK gpio=32 interrupts
 CHECK frames=OK count=23 ...
 CHECK modem=OK answered imei=...
 CHECK result=PASS
@@ -143,6 +169,7 @@ CHECK result=PASS
 |---|---|---|
 | `identity` | Que la unidad sepa quién es | Volvé a grabarla |
 | `radio` | Que el módulo de radio responda | Revisar que el módulo de radio esté bien conectado |
+| `dio0` | El cable DIO0 entre la radio y la placa (GPIO32) | Revisar ese cable/soldadura. Anotalo y avisale al responsable |
 | `frames` | Que tenga las escenas grabadas | Volvé a grabarla |
 | `modem` | El master debe tener módem; un slave no | Revisar que sea la unidad correcta (¿le tocaba ser master?) |
 
@@ -187,7 +214,9 @@ avisale al responsable: es importante.
    Si podés, poné las columnas de manera que las veas todas a la vez.
 2. Conectá la alimentación de las 5.
 3. Esperá **3 minutos**. Al principio pueden parpadear en amarillo: es normal,
-   significa que todavía se están conectando.
+   significa que todavía se están conectando. Después todas tienen que mostrar
+   la **escena 3**, igual en las 5 (no cambia sola de escena hasta que la
+   prueba lo pida).
 
 ### 6.2 Correr la prueba
 
