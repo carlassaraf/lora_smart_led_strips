@@ -114,6 +114,11 @@ static bool                     s_connected_notified = false;
  *  unbounded reconnect storm. Reset to 0 alongside s_connected_notified. */
 static uint8_t                  s_connected_notify_attempts = 0;
 #define CONNECTED_NOTIFY_MAX_ATTEMPTS 3U
+
+/** How long SV_CREATE_DCE waits for the modem to answer AT. The A7670 takes
+ *  ~20-40 s to boot after power-up; until it answers, GNSS power-on and SMS
+ *  sends only time out (and GNSS isn't retried). */
+#define MODEM_READY_TIMEOUT_MS 90000
 /** Set right before deliberately suspending an active DATA session (SMS
  *  check/notification via a COMMAND-mode round trip) -- doing that always
  *  kills the live MQTT/PPP session underneath, so SV_TEARDOWN checks this to
@@ -751,6 +756,31 @@ static void attempt_boot_notification(void) {
     s_boot_notified = send_boot_notification_now();
 }
 
+/** @brief Registered on the network (home or roaming): SMS can go out. */
+static bool modem_registered(void) {
+    int reg = -1;
+    return esp_modem_get_network_registration_state(s_dce, &reg) == ESP_OK && (reg == 1 || reg == 5);
+}
+
+/**
+ * @brief Block until the modem answers AT (or MODEM_READY_TIMEOUT_MS).
+ *        Also marks it as seen, for the self-test.
+ */
+static bool wait_modem_ready(void) {
+    int64_t start = esp_timer_get_time();
+    int64_t deadline = start + (int64_t)MODEM_READY_TIMEOUT_MS * 1000;
+    while (esp_timer_get_time() < deadline) {
+        if (esp_modem_sync(s_dce) == ESP_OK) {
+            s_modem_seen = true;
+            ESP_LOGI(TAG, "Modem answered AT after %lld ms", (long long)((esp_timer_get_time() - start) / 1000));
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    ESP_LOGW(TAG, "Modem didn't answer AT within %d s; carrying on", MODEM_READY_TIMEOUT_MS / 1000);
+    return false;
+}
+
 /**
  * @brief Runs (one step per call) the boot-time GPS fix attempt, entirely
  *        within SV_CONNECT's free COMMAND-mode window before data ever
@@ -775,6 +805,9 @@ static bool run_boot_sequence(void) {
     acquire_boot_gps();
     if (!s_boot_gps_done) return false; /* still polling for a fix */
 
+    /* Not registered yet: sending would only time out (~5 s per number).
+     * Retried on the next SV_CONNECT pass, and once MQTT is up. */
+    if (!modem_registered()) return true;
     s_boot_notified = send_boot_notification_now(); /* best-effort; retried later if this fails */
     return true;
 }
@@ -1055,6 +1088,7 @@ static void supervisor_task(void *arg) {
              * this, they capture the echoed command itself as "the response"
              * and return success in ~200ms, never actually seeing the real
              * OK/data. */
+            wait_modem_ready();
             esp_err_t echo_err = esp_modem_set_echo(s_dce, false);
             if (echo_err != ESP_OK) {
                 ESP_LOGW(TAG, "esp_modem_set_echo(false) failed: %s", esp_err_to_name(echo_err));
