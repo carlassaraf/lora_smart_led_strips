@@ -1,0 +1,6 @@
+# Flashing station and test scripts (flash_unit.py, test_boot_cycles.py,
+# test_installation.py). Install with:  python3 -m pip install -r requirements.txt
+esptool>=5.0
+pyserial>=3.5
+paho-mqtt>=2.0
+esp-idf-nvs-partition-gen>=0.1.6

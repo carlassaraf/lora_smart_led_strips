@@ -25,11 +25,31 @@ extern "C" {
 /** @brief Number of strips driven (one per configured GPIO). */
 #define RGB_STRIP_COUNT 3
 
-/** @brief LEDs per physical strip. Must match FRAME_PARTITION_FRAME_SIZE / 3. */
+/** @brief *Logical* pixels per strip: what callers render into. Must match
+ *         FRAME_PARTITION_FRAME_SIZE / 3. The physical LED count can be a
+ *         multiple of this (see rgb_strip_set_physical_led_count()). */
 #define RGB_STRIP_LED_COUNT CONFIG_RGB_STRIP_LED_COUNT
 
-/** @brief Bytes per strip buffer (3 bytes/LED). */
+/** @brief Bytes per logical strip buffer (3 bytes/pixel) -- the size every
+ *         buffer passed to rgb_strip_show()/rgb_strip_show_channels() has. */
 #define RGB_STRIP_BYTES_PER_STRIP (RGB_STRIP_LED_COUNT * 3)
+
+/** @brief Largest supported physical LED count per strip (the 300-LED variant). */
+#define RGB_STRIP_MAX_PHYSICAL_LEDS 300
+
+/**
+ * @brief Set how many LEDs each physical strip has: 100 or 300 (any multiple
+ *        of ::RGB_STRIP_LED_COUNT up to ::RGB_STRIP_MAX_PHYSICAL_LEDS). Each
+ *        logical pixel is repeated `count / RGB_STRIP_LED_COUNT` times on the
+ *        wire, so a 300-LED unit shows the same image stretched ×3, with the
+ *        same timing (docs/ARCHITECTURE.md §12.6). Defaults to
+ *        ::RGB_STRIP_LED_COUNT. May be called before or after rgb_strip_init().
+ * @return ESP_OK, or ESP_ERR_INVALID_ARG for an unsupported count.
+ */
+esp_err_t rgb_strip_set_physical_led_count(uint16_t count);
+
+/** @brief Current physical LED count per strip. */
+uint16_t rgb_strip_physical_led_count(void);
 
 /**
  * @brief Create the RMT channel + encoder for each configured GPIO and enable them.

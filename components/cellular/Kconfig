@@ -2,13 +2,13 @@ menu "Cellular Modem (A76XX)"
 
     config CELLULAR_UART_TX_PIN
         int "UART TX pin (ESP32 -> modem RX)"
-        default 18
+        default 19
         help
             Must match the actual wiring on the target PCB.
 
     config CELLULAR_UART_RX_PIN
         int "UART RX pin (ESP32 <- modem TX)"
-        default 19
+        default 18
         help
             Must match the actual wiring on the target PCB.
 

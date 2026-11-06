@@ -1,0 +1,43 @@
+menu "SX127x LoRa radio (RFM95)"
+
+    config SX127X_PIN_MISO
+        int "MISO GPIO"
+        default 12
+        help
+            GPIO12 is a strapping pin (flash voltage). See
+            docs/ARCHITECTURE.md §12.7 before changing anything here.
+
+    config SX127X_PIN_MOSI
+        int "MOSI GPIO"
+        default 13
+
+    config SX127X_PIN_SCK
+        int "SCK GPIO"
+        default 14
+
+    config SX127X_PIN_CS
+        int "NSS (CS) GPIO"
+        default 15
+
+    config SX127X_PIN_RESET
+        int "RESET GPIO"
+        default 2
+        help
+            Driven low to reset the radio, then released to input (high-Z),
+            never driven high (GPIO2 is a strapping pin).
+
+    config SX127X_PIN_DIO0
+        int "DIO0 GPIO (-1 = not connected, poll instead)"
+        default 32
+        help
+            TxDone/RxDone interrupt from the radio. GPIO32 on the carrier
+            PCB. Tested at boot (`id check` reports it); if the test fails,
+            or this is -1, the driver polls RegIrqFlags over SPI instead.
+
+    config SX127X_SPI_FREQ_HZ
+        int "SPI clock (Hz)"
+        default 8000000
+        help
+            The SX1276 accepts up to 10 MHz.
+
+endmenu

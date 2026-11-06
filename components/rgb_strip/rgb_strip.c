@@ -30,6 +30,42 @@ static const int s_gpio[RGB_STRIP_COUNT] = {
 static rmt_channel_handle_t s_channel[RGB_STRIP_COUNT];
 static rmt_encoder_handle_t s_encoder[RGB_STRIP_COUNT];
 
+/** Physical LEDs per strip; a multiple of RGB_STRIP_LED_COUNT. */
+static uint16_t s_physical_leds = RGB_STRIP_LED_COUNT;
+/** Upscaled wire buffers, one per strip (RMT reads them during transmit). */
+static uint8_t s_phys_buf[RGB_STRIP_COUNT][RGB_STRIP_MAX_PHYSICAL_LEDS * 3];
+
+esp_err_t rgb_strip_set_physical_led_count(uint16_t count) {
+    if (count == 0 || count > RGB_STRIP_MAX_PHYSICAL_LEDS || count % RGB_STRIP_LED_COUNT != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_physical_leds = count;
+    ESP_LOGI(TAG, "Physical LEDs per strip: %u (x%u upscale)", count, count / RGB_STRIP_LED_COUNT);
+    return ESP_OK;
+}
+
+uint16_t rgb_strip_physical_led_count(void) {
+    return s_physical_leds;
+}
+
+/**
+ * @brief Expands one logical buffer into strip i's wire buffer, repeating
+ *        each 3-byte pixel `scale` times.
+ * @return Number of bytes to transmit.
+ */
+static size_t upscale(int i, const uint8_t *logical) {
+    uint16_t scale = s_physical_leds / RGB_STRIP_LED_COUNT;
+    uint8_t *out = s_phys_buf[i];
+    for (size_t px = 0; px < RGB_STRIP_LED_COUNT; ++px) {
+        for (uint16_t r = 0; r < scale; ++r) {
+            *out++ = logical[px * 3 + 0];
+            *out++ = logical[px * 3 + 1];
+            *out++ = logical[px * 3 + 2];
+        }
+    }
+    return (size_t)s_physical_leds * 3;
+}
+
 esp_err_t rgb_strip_init(void) {
     for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
         rmt_tx_channel_config_t chan_cfg = {
@@ -58,8 +94,8 @@ esp_err_t rgb_strip_init(void) {
             return err;
         }
     }
-    ESP_LOGI(TAG, "%d strips of %d LEDs ready on GPIO %d/%d/%d",
-             RGB_STRIP_COUNT, RGB_STRIP_LED_COUNT, s_gpio[0], s_gpio[1], s_gpio[2]);
+    ESP_LOGI(TAG, "%d strips of %u LEDs ready on GPIO %d/%d/%d",
+             RGB_STRIP_COUNT, s_physical_leds, s_gpio[0], s_gpio[1], s_gpio[2]);
     return ESP_OK;
 }
 
@@ -96,7 +132,8 @@ esp_err_t rgb_strip_show(const uint8_t *pixels, size_t len) {
      * wiring, etc.) shouldn't also stop the other two from updating. */
     esp_err_t first_err = ESP_OK;
     for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
-        esp_err_t err = show_one_channel(i, pixels, len);
+        size_t phys_len = upscale(i, pixels);
+        esp_err_t err = show_one_channel(i, s_phys_buf[i], phys_len);
         if (err != ESP_OK && first_err == ESP_OK) first_err = err;
     }
     return first_err;
@@ -110,7 +147,8 @@ esp_err_t rgb_strip_show_channels(const uint8_t *const pixels[RGB_STRIP_COUNT], 
 
     esp_err_t first_err = ESP_OK;
     for (int i = 0; i < RGB_STRIP_COUNT; ++i) {
-        esp_err_t err = show_one_channel(i, pixels[i], len);
+        size_t phys_len = upscale(i, pixels[i]);
+        esp_err_t err = show_one_channel(i, s_phys_buf[i], phys_len);
         if (err != ESP_OK && first_err == ESP_OK) first_err = err;
     }
     return first_err;

@@ -1,0 +1,52 @@
+menu "LoRa link (group protocol)"
+
+    config LORA_BASE_FREQ_HZ
+        int "Channel 0 frequency (Hz)"
+        default 915200000
+        help
+            AU915-style grid: channel N = base + N * 200 kHz. Argentina uses
+            915-928 MHz; confirm ENACOM limits before deployment (§12.7).
+
+    config LORA_GROUP_CHANNELS
+        int "Number of channels groups are spread over"
+        default 8
+        help
+            Interim rule until masters pick channels over the backbone
+            (§12.5): group G uses channel (G - 1) mod this value.
+
+    config LORA_SF
+        int "Spreading factor"
+        range 7 12
+        default 7
+
+    config LORA_BW_HZ
+        int "Bandwidth (Hz): 125000, 250000 or 500000"
+        default 125000
+
+    config LORA_TX_POWER_DBM
+        int "TX power (dBm, 2..17)"
+        range 2 17
+        default 14
+
+    config LORA_BEACON_MS
+        int "Master beacon period (ms)"
+        default 30000
+
+    config LORA_ROLLCALL_MS
+        int "Status roll call period (ms)"
+        default 300000
+
+    config LORA_SCENE_REPEATS
+        int "Copies of each scene change"
+        default 3
+
+    config LORA_NETWORK_KEY
+        string "Fleet LoRa key (32 hex digits)"
+        default "5a1c9e3b77d2408fa61e0c4d93b2f857"
+        help
+            Authenticates every LoRa packet (§12.3.3, option A: one key for
+            the whole fleet). The default is a TEST key that is public in the
+            repository. Before deployment, set the production key in a local,
+            git-ignored sdkconfig file on the release build machine.
+
+endmenu

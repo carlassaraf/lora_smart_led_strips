@@ -2,3 +2,5 @@
 build
 tools/*.bin
 managed_components
+release
+__pycache__

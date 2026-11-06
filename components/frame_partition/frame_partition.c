@@ -1,51 +1,76 @@
 /**
  * @file frame_partition.c
- * @brief See frame_partition.h. Sector-safe read/write against the "frames"
- *        data partition (esp_partition API — no external flash chip).
+ * @brief See frame_partition.h. A/B frames slots with a self-describing
+ *        header, active slot persisted in NVS.
  */
 
-#include <stdlib.h>
 #include <string.h>
 #include "frame_partition.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_rom_crc.h"
 #include "nvs_flash.h"
 #include "nvs.h"
-#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
 static const char *TAG = "frame_partition";
 
-/** NOR flash erase granularity; esp_partition_erase_range() requires this alignment. */
-#define SECTOR_SIZE 4096U
+#define NVS_NAMESPACE  "frame_part"
+#define NVS_KEY_ACTIVE "active"
 
-/** NVS namespace/key persisting the provisioned frame count across reboots. */
-#define NVS_NAMESPACE "frame_part"
-#define NVS_KEY_COUNT "count"
+/** Chunk size for CRC passes over flash (stack buffer). */
+#define CRC_CHUNK 512U
 
-static const esp_partition_t *s_partition;
-/** Serializes frame_partition_read()/frame_partition_write() against each other —
- *  a write erases a sector (all bits -> 1) before rewriting it, so a read
- *  landing in that window would see garbage without this lock. Also guards
- *  s_frame_count, kept in step with the NVS-persisted value. */
+static const esp_partition_t *s_slot[2];
 static SemaphoreHandle_t s_lock;
-static uint16_t s_frame_count;
+static uint8_t s_active;              /**< Index into s_slot of the image being read. */
+static bool s_active_valid;           /**< False if neither slot held a valid image. */
+static frame_partition_header_t s_hdr; /**< Header of the active image (valid if s_active_valid). */
 
-static esp_err_t persist_frame_count(uint16_t count) {
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+/** @brief Read and fully validate one slot's image. */
+static esp_err_t validate_slot(uint8_t slot, frame_partition_header_t *out) {
+    const esp_partition_t *p = s_slot[slot];
+    if (!p) return ESP_ERR_NOT_FOUND;
+    frame_partition_header_t hdr;
+    esp_err_t err = esp_partition_read(p, 0, &hdr, sizeof(hdr));
     if (err != ESP_OK) return err;
-    err = nvs_set_u16(handle, NVS_KEY_COUNT, count);
-    if (err == ESP_OK) err = nvs_commit(handle);
-    nvs_close(handle);
+    if (hdr.magic != FRAME_PARTITION_MAGIC || hdr.format != FRAME_PARTITION_FORMAT ||
+        hdr.frame_size != FRAME_PARTITION_FRAME_SIZE) {
+        return ESP_ERR_INVALID_VERSION;
+    }
+    size_t data_len = (size_t)hdr.count * FRAME_PARTITION_FRAME_SIZE;
+    if (hdr.count == 0 || FRAME_PARTITION_HEADER_SIZE + data_len > p->size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    uint8_t buf[CRC_CHUNK];
+    uint32_t crc = 0;
+    for (size_t off = 0; off < data_len; off += CRC_CHUNK) {
+        size_t n = (data_len - off) < CRC_CHUNK ? (data_len - off) : CRC_CHUNK;
+        err = esp_partition_read(p, FRAME_PARTITION_HEADER_SIZE + off, buf, n);
+        if (err != ESP_OK) return err;
+        crc = esp_rom_crc32_le(crc, buf, n);
+    }
+    if (crc != hdr.crc32) return ESP_ERR_INVALID_CRC;
+    if (out) *out = hdr;
+    return ESP_OK;
+}
+
+static esp_err_t persist_active(uint8_t slot) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_set_u8(h, NVS_KEY_ACTIVE, slot);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
     return err;
 }
 
 esp_err_t frame_partition_init(void) {
-    s_partition = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "frames");
-    if (!s_partition) {
-        ESP_LOGE(TAG, "\"frames\" partition not found - check partitions.csv");
+    s_slot[0] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "frames_0");
+    s_slot[1] = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x40, "frames_1");
+    if (!s_slot[0] || !s_slot[1]) {
+        ESP_LOGE(TAG, "frames_0/frames_1 partitions not found - check partitions.csv");
         return ESP_ERR_NOT_FOUND;
     }
     s_lock = xSemaphoreCreateMutex();
@@ -58,98 +83,115 @@ esp_err_t frame_partition_init(void) {
     }
     ESP_ERROR_CHECK(err);
 
-    nvs_handle_t handle;
-    esp_err_t open_err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (open_err == ESP_OK) {
-        esp_err_t get_err = nvs_get_u16(handle, NVS_KEY_COUNT, &s_frame_count);
-        nvs_close(handle);
-        if (get_err == ESP_ERR_NVS_NOT_FOUND) {
-            uint16_t cap = frame_partition_capacity();
-            uint16_t initial = CONFIG_FRAME_PARTITION_INITIAL_FRAME_COUNT;
-            s_frame_count = initial > cap ? cap : initial;
-            persist_frame_count(s_frame_count);
-            ESP_LOGI(TAG, "No frame count stored yet, seeding %u from Kconfig default", (unsigned)s_frame_count);
-        } else if (get_err != ESP_OK) {
-            ESP_LOGE(TAG, "nvs_get_u16(count) failed: %s", esp_err_to_name(get_err));
-        }
-    } else {
-        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(open_err));
+    uint8_t preferred = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, NVS_KEY_ACTIVE, &preferred);
+        nvs_close(h);
     }
+    preferred = preferred ? 1 : 0;
 
-    ESP_LOGI(TAG, "\"frames\" partition: %u bytes, capacity %u frames, %u provisioned",
-             (unsigned)s_partition->size, (unsigned)frame_partition_capacity(), (unsigned)s_frame_count);
+    s_active_valid = false;
+    for (int attempt = 0; attempt < 2 && !s_active_valid; ++attempt) {
+        uint8_t slot = attempt == 0 ? preferred : (uint8_t)(1 - preferred);
+        err = validate_slot(slot, &s_hdr);
+        if (err == ESP_OK) {
+            s_active = slot;
+            s_active_valid = true;
+            if (attempt == 1) {
+                ESP_LOGW(TAG, "frames_%u invalid, falling back to frames_%u", preferred, slot);
+                persist_active(slot);
+            }
+        } else {
+            ESP_LOGW(TAG, "frames_%u has no valid image (%s)", slot, esp_err_to_name(err));
+        }
+    }
+    if (!s_active_valid) {
+        s_active = preferred;
+        memset(&s_hdr, 0, sizeof(s_hdr));
+        ESP_LOGE(TAG, "No valid frames image in either slot");
+    } else {
+        ESP_LOGI(TAG, "frames_%u active: %u frames, version %lu, crc %08lx",
+                 s_active, s_hdr.count, (unsigned long)s_hdr.version, (unsigned long)s_hdr.crc32);
+    }
     return ESP_OK;
 }
 
-uint16_t frame_partition_frame_count(void) {
-    return s_frame_count;
-}
-
-esp_err_t frame_partition_set_frame_count(uint16_t count) {
-    if (!s_partition) return ESP_ERR_INVALID_STATE;
-    if (count > frame_partition_capacity()) return ESP_ERR_INVALID_ARG;
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_frame_count = count;
-    esp_err_t err = persist_frame_count(count);
-    xSemaphoreGive(s_lock);
-    return err;
-}
+uint16_t frame_partition_frame_count(void) { return s_active_valid ? s_hdr.count : 0; }
+uint32_t frame_partition_version(void) { return s_active_valid ? s_hdr.version : 0; }
+uint32_t frame_partition_crc(void) { return s_active_valid ? s_hdr.crc32 : 0; }
+uint8_t frame_partition_active_slot(void) { return s_active; }
 
 uint16_t frame_partition_capacity(void) {
-    if (!s_partition) return 0;
-    return (uint16_t)(s_partition->size / FRAME_PARTITION_FRAME_SIZE);
-}
-
-static esp_err_t validate(uint16_t frame_num, size_t buf_len, size_t *out_offset) {
-    if (!s_partition) return ESP_ERR_INVALID_STATE;
-    if (frame_num < 1 || frame_num > frame_partition_capacity()) return ESP_ERR_INVALID_ARG;
-    if (buf_len < FRAME_PARTITION_FRAME_SIZE) return ESP_ERR_INVALID_ARG;
-    *out_offset = (size_t)(frame_num - 1) * FRAME_PARTITION_FRAME_SIZE;
-    return ESP_OK;
+    if (!s_slot[0]) return 0;
+    return (uint16_t)((s_slot[0]->size - FRAME_PARTITION_HEADER_SIZE) / FRAME_PARTITION_FRAME_SIZE);
 }
 
 esp_err_t frame_partition_read(uint16_t frame_num, uint8_t *buf, size_t buf_size) {
-    size_t offset;
-    esp_err_t err = validate(frame_num, buf_size, &offset);
-    if (err != ESP_OK) return err;
-
+    if (!s_lock || !s_active_valid) return ESP_ERR_INVALID_STATE;
+    if (frame_num < 1 || frame_num > s_hdr.count || !buf || buf_size < FRAME_PARTITION_FRAME_SIZE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t offset = FRAME_PARTITION_HEADER_SIZE + (size_t)(frame_num - 1) * FRAME_PARTITION_FRAME_SIZE;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    err = esp_partition_read(s_partition, offset, buf, FRAME_PARTITION_FRAME_SIZE);
+    esp_err_t err = esp_partition_read(s_slot[s_active], offset, buf, FRAME_PARTITION_FRAME_SIZE);
     xSemaphoreGive(s_lock);
     return err;
 }
 
-esp_err_t frame_partition_write(uint16_t frame_num, const uint8_t *data, size_t len) {
-    if (len != FRAME_PARTITION_FRAME_SIZE) return ESP_ERR_INVALID_ARG;
-    size_t offset;
-    esp_err_t err = validate(frame_num, len, &offset);
-    if (err != ESP_OK) return err;
-
-    /* The frame may straddle a sector boundary (300 doesn't divide 4096
-     * evenly) - read/erase/write every sector it touches, not just one. */
-    size_t first_sector = (offset / SECTOR_SIZE) * SECTOR_SIZE;
-    size_t last_sector   = ((offset + FRAME_PARTITION_FRAME_SIZE - 1) / SECTOR_SIZE) * SECTOR_SIZE;
-    size_t span          = last_sector - first_sector + SECTOR_SIZE;
-
-    uint8_t *sector_buf = malloc(span);
-    if (!sector_buf) return ESP_ERR_NO_MEM;
-
+esp_err_t frame_partition_inactive_begin(size_t total_size) {
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    const esp_partition_t *p = s_slot[1 - s_active];
+    if (total_size > p->size) return ESP_ERR_INVALID_SIZE;
+    size_t erase = (total_size + p->erase_size - 1) / p->erase_size * p->erase_size;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    err = esp_partition_read(s_partition, first_sector, sector_buf, span);
+    esp_err_t err = esp_partition_erase_range(p, 0, erase);
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+esp_err_t frame_partition_inactive_write(size_t offset, const uint8_t *data, size_t len) {
+    if (!s_lock || !data) return ESP_ERR_INVALID_ARG;
+    const esp_partition_t *p = s_slot[1 - s_active];
+    if (offset + len > p->size) return ESP_ERR_INVALID_SIZE;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = esp_partition_write(p, offset, data, len);
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
+esp_err_t frame_partition_inactive_validate(uint32_t *out_version) {
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    frame_partition_header_t hdr;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = validate_slot((uint8_t)(1 - s_active), &hdr);
+    xSemaphoreGive(s_lock);
+    if (err == ESP_OK && out_version) *out_version = hdr.version;
+    return err;
+}
+
+uint32_t frame_partition_inactive_version(void) {
+    uint32_t v = 0;
+    return frame_partition_inactive_validate(&v) == ESP_OK ? v : 0;
+}
+
+esp_err_t frame_partition_activate_inactive(void) {
+    if (!s_lock) return ESP_ERR_INVALID_STATE;
+    uint8_t next = (uint8_t)(1 - s_active);
+    frame_partition_header_t hdr;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = validate_slot(next, &hdr);
     if (err == ESP_OK) {
-        memcpy(sector_buf + (offset - first_sector), data, FRAME_PARTITION_FRAME_SIZE);
-        err = esp_partition_erase_range(s_partition, first_sector, span);
-    }
-    if (err == ESP_OK) {
-        err = esp_partition_write(s_partition, first_sector, sector_buf, span);
+        err = persist_active(next);
+        if (err == ESP_OK) {
+            s_active = next;
+            s_hdr = hdr;
+            s_active_valid = true;
+        }
     }
     xSemaphoreGive(s_lock);
-
-    free(sector_buf);
-
-    if (err == ESP_OK && frame_num > s_frame_count) {
-        frame_partition_set_frame_count(frame_num);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Activated frames_%u (version %lu, %u frames)", next, (unsigned long)hdr.version, hdr.count);
     }
     return err;
 }
