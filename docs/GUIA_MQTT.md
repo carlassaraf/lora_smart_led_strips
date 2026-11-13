@@ -308,7 +308,7 @@ el loop, el frame que se ve en este momento es otro.
 | `frames.pending` | Versión de una imagen válida esperando en el slot inactivo (`0` = ninguna) |
 | `power_mv`, `power_ma` | Lectura del sensado de alimentación y la corriente calculada a partir de ella |
 | `temp_c` | Temperatura del LM35. Un `0.0` exacto suele indicar que el sensor no está montado o conectado |
-| `aht_temp_c`, `aht_hum` | Temperatura y humedad del AHT10. Ambas en `0.0` cuando la unidad no tiene AHT10 o no responde |
+| `aht_temp_c`, `aht_hum` | Temperatura y humedad del AHT10. **Solo los maestros tienen AHT10**: siempre `0.0` en los esclavos, y `0.0` en un maestro cuyo sensor no responde (lo reintenta cada 5 min) |
 | `out` | Estado de la salida del LED de estado |
 | `gate` | `1` si las tiras y el LED pueden encenderse (entrada activa, u `OVR1`) |
 | `ovr` | Flag de anulación |
