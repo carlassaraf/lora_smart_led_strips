@@ -88,7 +88,7 @@ route by topic.
 ## 4. Unit status JSON
 
 Every unit (the master itself, and each slave via the master) publishes,
-retained, every 5 minutes and on request:
+retained, every minute and on request:
 
 ```json
 {"inst":1,"group":1,"unit":3,"role":"slave","online":true,

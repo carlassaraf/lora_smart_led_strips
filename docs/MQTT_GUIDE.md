@@ -204,8 +204,8 @@ call takes up to about 30 s. Statuses arrive one by one. Slave units that
 don't exist simply never answer, and nothing is published for them.
 
 **Timing.** Without any command, the master publishes its own status every
-5 min (`APP_STATUS_PERIOD_MS`). It also starts a roll call 15 s after boot,
-every 5 min after that (`LORA_ROLLCALL_MS`), and on every MQTT connect.
+minute (`APP_STATUS_PERIOD_MS`). It also starts a roll call 15 s after boot,
+every minute after that (`LORA_ROLLCALL_MS`), and on every MQTT connect.
 
 **`NET0`.** After `NET0` the master can only be reached by SMS: `NET1` must
 come by SMS (§6). The data link drop is deliberate, so it isn't reported as
@@ -299,7 +299,7 @@ frame showing now is different.
 | `frames.pending` | Version of a valid image waiting in the inactive slot (`0` = none) |
 | `power_mv`, `power_ma` | Power-sense reading and the current calculated from it |
 | `temp_c` | LM35 temperature. An exact `0.0` usually means the sensor isn't fitted or connected |
-| `aht_temp_c`, `aht_hum` | AHT10 temperature and humidity. Both `0.0` when the AHT10 isn't answering |
+| `aht_temp_c`, `aht_hum` | AHT10 temperature and humidity. Both `0.0` when the unit has no AHT10 or it isn't answering |
 | `out` | Status LED output state |
 | `gate` | `1` if strips and LED are allowed to light (input active, or `OVR1`) |
 | `ovr` | Override flag |

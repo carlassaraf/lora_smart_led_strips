@@ -210,8 +210,8 @@ Las unidades esclavas que no existen simplemente nunca responden, y no se
 publica nada por ellas.
 
 **Tiempos.** Sin ningún comando, el maestro publica su propio status cada
-5 min (`APP_STATUS_PERIOD_MS`). También hace un pase de lista 15 s después
-de arrancar, luego cada 5 min (`LORA_ROLLCALL_MS`), y en cada conexión MQTT.
+1 min (`APP_STATUS_PERIOD_MS`). También hace un pase de lista 15 s después
+de arrancar, luego cada 1 min (`LORA_ROLLCALL_MS`), y en cada conexión MQTT.
 
 **`NET0`.** Después de `NET0` al maestro solo se llega por SMS: `NET1` tiene
 que llegar por SMS (§6). La caída del enlace de datos es intencional, así que
@@ -306,7 +306,7 @@ el loop, el frame que se ve en este momento es otro.
 | `frames.pending` | Versión de una imagen válida esperando en el slot inactivo (`0` = ninguna) |
 | `power_mv`, `power_ma` | Lectura del sensado de alimentación y la corriente calculada a partir de ella |
 | `temp_c` | Temperatura del LM35. Un `0.0` exacto suele indicar que el sensor no está montado o conectado |
-| `aht_temp_c`, `aht_hum` | Temperatura y humedad del AHT10. Ambas en `0.0` cuando el AHT10 no responde |
+| `aht_temp_c`, `aht_hum` | Temperatura y humedad del AHT10. Ambas en `0.0` cuando la unidad no tiene AHT10 o no responde |
 | `out` | Estado de la salida del LED de estado |
 | `gate` | `1` si las tiras y el LED pueden encenderse (entrada activa, u `OVR1`) |
 | `ovr` | Flag de anulación |

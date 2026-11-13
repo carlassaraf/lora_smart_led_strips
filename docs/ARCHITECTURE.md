@@ -1663,7 +1663,7 @@ goes away with the private broker.
   scene.
 - **Status roll call**: the master sends `STATUS_REQ` to units 1–24 of its
   group in turn (24 × ~0.2 s ≈ 5 s at SF7/BW125), every `LORA_ROLLCALL_MS`
-  (default 10 min) and on demand (`STA` to
+  (default 1 min) and on demand (`STA` to
   `columna/<inst>/<group>/<unit>/cmd`).
   `STATUS` is a compact binary struct: power, temperature, humidity,
   gate/override state, RSSI/SNR of the last beacon, fw version, frames CRC,
