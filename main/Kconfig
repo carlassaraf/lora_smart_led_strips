@@ -19,7 +19,7 @@ config APP_LOCAL_ORDER_LEAD_MS
 
 config APP_STATUS_PERIOD_MS
     int "Master: publish its own status every (ms)"
-    default 300000
+    default 60000
 
 endmenu
 

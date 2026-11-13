@@ -34,7 +34,7 @@ menu "LoRa link (group protocol)"
 
     config LORA_ROLLCALL_MS
         int "Status roll call period (ms)"
-        default 300000
+        default 60000
 
     config LORA_SCENE_REPEATS
         int "Copies of each scene change"
