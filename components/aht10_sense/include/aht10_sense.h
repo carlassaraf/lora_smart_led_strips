@@ -25,16 +25,20 @@ extern "C" {
 #endif
 
 /**
- * @brief Brings up the I2C bus (CONFIG_AHT10_SENSE_SDA_GPIO/_SCL_GPIO) and
- *        the AHT10 on it. Call once, before aht10_sense_read().
+ * @brief Enables the sensor on this unit and brings up the I2C bus
+ *        (CONFIG_AHT10_SENSE_SDA_GPIO/_SCL_GPIO) and the AHT10 on it. Only
+ *        masters have an AHT10, so only masters call this; on a unit that
+ *        never does, aht10_sense_read() returns at once without touching
+ *        the bus.
  * @return ESP_OK on success. Any error from the underlying i2cdev/aht init
- *         calls otherwise (e.g. ESP_ERR_TIMEOUT if the sensor doesn't ACK on
- *         the bus -- check wiring/pull-ups). On failure the sensor is treated
- *         as not fitted (not every unit has one) until the next reboot.
+ *         calls otherwise (e.g. ESP_ERR_INVALID_RESPONSE if the sensor
+ *         doesn't ACK -- check wiring/pull-ups). The sensor stays enabled:
+ *         aht10_sense_read() retries the bring-up every
+ *         CONFIG_AHT10_SENSE_RETRY_MS until it answers.
  */
 esp_err_t aht10_sense_init(void);
 
-/** @brief True if aht10_sense_init() found the sensor. */
+/** @brief True once the sensor has been brought up. */
 bool aht10_sense_present(void);
 
 /**
@@ -43,9 +47,10 @@ bool aht10_sense_present(void);
  *        cheaper way to get just one).
  * @param temperature_c Set to the reading in degrees C. Left at 0 on error.
  * @param humidity_pct Set to the reading in %RH. Left at 0 on error.
- * @return ESP_OK on success, ESP_ERR_NOT_FOUND straight away (no I2C
- *         traffic) if init didn't find the sensor, or whatever error the
- *         underlying I2C transaction returned (e.g. ESP_ERR_TIMEOUT) -- unlike
+ * @return ESP_OK on success; ESP_ERR_NOT_SUPPORTED at once on a unit that
+ *         never called aht10_sense_init() (slaves); ESP_ERR_NOT_FOUND at once
+ *         while the sensor isn't up and the next bring-up attempt isn't due;
+ *         otherwise whatever error the bring-up or the I2C read returned (e.g. ESP_ERR_TIMEOUT) -- unlike
  *         power_sense/temp_sense, callers can distinguish a real 0 reading
  *         from a failed one.
  */

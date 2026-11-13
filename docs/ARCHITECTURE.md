@@ -37,7 +37,7 @@ frame_mngr_init();                             // starts frame_mngr_task
 frame_mngr_set_error_callback(on_frame_mngr_error);
 power_sense_init();
 temp_sense_init(power_sense_get_adc_handle());  // shares power_sense's ADC1 unit -- see §8
-aht10_sense_init();
+aht10_sense_init();                            // masters only -- see §12.14
 esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
 led_indicator_init();
 ```
@@ -1906,13 +1906,13 @@ frame_mngr_init();                     // local clock until the installation clo
 frame_mngr_set_error_callback(on_frame_mngr_error);
 power_sense_init();
 temp_sense_init(power_sense_get_adc_handle());
-aht10_sense_init();
 led_indicator_init();
 if (identity_provisioned()) {
   lora_link_init(identity_role());     // master: group + backbone; slave: group (or backbone if lost)
   esp_event_handler_register(LORA_EVENT, ESP_EVENT_ANY_ID, on_lora_event, NULL);
 }
 if (identity_role() == ROLE_MASTER) {
+  aht10_sense_init();                  // only masters have an AHT10; retried every AHT10_SENSE_RETRY_MS until it answers
   cellular_init(&config);              // config built from identity, not Kconfig
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
   gps_init();                          // NEO-6M, optional (§3.6.2)
@@ -1931,7 +1931,7 @@ Pin map (this iteration, ESP32-WROOM-32D dev kit):
 | 12 / 13 / 14 / 15 | RFM95 MISO / MOSI / SCK / CS (12 and 15 are strapping pins, §12.7) |
 | 16 / 34 | NEO-6M GPS: ESP32 TX / RX (UART2; 34 is input-only; masters only) |
 | 18 / 19 | A7670 UART TX / RX |
-| 21 / 22 | AHT10 SDA / SCL |
+| 21 / 22 | AHT10 SDA / SCL (masters only; slaves never touch the bus) |
 | 25 / 26 / 27 | RGB strips |
 | 32 | RFM95 DIO0 |
 | 33 | `led_indicator` |

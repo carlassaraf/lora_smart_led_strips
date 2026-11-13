@@ -110,7 +110,7 @@ A unit that stops answering roll calls is published as
 | `synced` | Slave's clock is aligned to its master (should be 1) |
 | `frames.crc` | Must be identical across the installation, otherwise `FRM5` shows different images |
 | `rssi_*`, `snr_*` | Radio link quality; below about −110 dBm is worth a look |
-| `power_ma`, `temp_c`, `aht_*` | Same sensor values the text report had |
+| `power_ma`, `temp_c`, `aht_*` | Same sensor values the text report had. `aht_*` only on masters (slaves have no AHT10 and always report `0.0`) |
 | `out`, `gate`, `ovr` | Status LED commanded state, luminaria input gate, override |
 | `last_error` | Latest rejected command or fault on that unit |
 | `gps`, `gps_sats`, `lat`, `lon` | Master only: last GPS check (`fix`/`no_fix`/`absent`), satellites, latest position (`null` before the first fix). The same `lat`/`lon` as the hello |

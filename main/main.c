@@ -574,6 +574,7 @@ static void on_lora_event(void *arg, esp_event_base_t base, int32_t id, void *ev
 /* ------------------------------------------------------------------ */
 
 static void start_master(void) {
+  aht10_sense_init(); /* masters only; before cellular, whose SMS reports read it. Retried if it doesn't answer */
   const char *p = CONFIG_APP_TOPIC_PREFIX;
   snprintf(s_t_cmd, sizeof(s_t_cmd), "%s/%u/cmd", p, s_id->inst);
   snprintf(s_t_cmd_in, sizeof(s_t_cmd_in), "%s/%u/cmd/in", p, s_id->inst);
@@ -623,7 +624,6 @@ void app_main(void)
   frame_mngr_set_error_callback(on_frame_mngr_error);
   power_sense_init();
   temp_sense_init(power_sense_get_adc_handle()); /* shares power_sense's ADC1 unit */
-  aht10_sense_init();
   led_indicator_init();
   sx127x_init();
   self_test_register();

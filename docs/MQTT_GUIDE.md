@@ -301,7 +301,7 @@ frame showing now is different.
 | `frames.pending` | Version of a valid image waiting in the inactive slot (`0` = none) |
 | `power_mv`, `power_ma` | Power-sense reading and the current calculated from it |
 | `temp_c` | LM35 temperature. An exact `0.0` usually means the sensor isn't fitted or connected |
-| `aht_temp_c`, `aht_hum` | AHT10 temperature and humidity. Both `0.0` when the unit has no AHT10 or it isn't answering |
+| `aht_temp_c`, `aht_hum` | AHT10 temperature and humidity. **Only masters have an AHT10**: always `0.0` on slaves, and `0.0` on a master whose sensor isn't answering (it retries every 5 min) |
 | `out` | Status LED output state |
 | `gate` | `1` if strips and LED are allowed to light (input active, or `OVR1`) |
 | `ovr` | Override flag |

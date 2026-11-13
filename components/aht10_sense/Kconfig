@@ -28,4 +28,13 @@ menu "AHT10 Sense (ambient temperature & humidity)"
             Most AHT10 breakout boards tie ADDR to GND (address 0x38, the
             default here). Enable this only if ADDR is wired to VCC instead.
 
+    config AHT10_SENSE_RETRY_MS
+        int "Retry bringing the sensor up every (ms)"
+        default 300000
+        help
+            Masters only (slaves have no AHT10 and never touch the bus). If
+            the sensor doesn't answer at boot, or until it first does, a
+            read tries to bring it up again at most this often. With no
+            sensor on the bus an attempt fails in well under a second.
+
 endmenu
