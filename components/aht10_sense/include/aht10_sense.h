@@ -17,6 +17,7 @@
 #ifndef AHT10_SENSE_H
 #define AHT10_SENSE_H
 
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -28,9 +29,13 @@ extern "C" {
  *        the AHT10 on it. Call once, before aht10_sense_read().
  * @return ESP_OK on success. Any error from the underlying i2cdev/aht init
  *         calls otherwise (e.g. ESP_ERR_TIMEOUT if the sensor doesn't ACK on
- *         the bus -- check wiring/pull-ups).
+ *         the bus -- check wiring/pull-ups). On failure the sensor is treated
+ *         as not fitted (not every unit has one) until the next reboot.
  */
 esp_err_t aht10_sense_init(void);
+
+/** @brief True if aht10_sense_init() found the sensor. */
+bool aht10_sense_present(void);
 
 /**
  * @brief Takes a fresh reading of both temperature and humidity in one I2C
@@ -38,8 +43,9 @@ esp_err_t aht10_sense_init(void);
  *        cheaper way to get just one).
  * @param temperature_c Set to the reading in degrees C. Left at 0 on error.
  * @param humidity_pct Set to the reading in %RH. Left at 0 on error.
- * @return ESP_OK on success, or whatever error the underlying I2C
- *         transaction returned (e.g. ESP_ERR_TIMEOUT) -- unlike
+ * @return ESP_OK on success, ESP_ERR_NOT_FOUND straight away (no I2C
+ *         traffic) if init didn't find the sensor, or whatever error the
+ *         underlying I2C transaction returned (e.g. ESP_ERR_TIMEOUT) -- unlike
  *         power_sense/temp_sense, callers can distinguish a real 0 reading
  *         from a failed one.
  */

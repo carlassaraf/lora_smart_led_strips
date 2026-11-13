@@ -1,5 +1,6 @@
 #include "aht10_sense.h"
 #include "sdkconfig.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include "esp_log.h"
@@ -8,6 +9,10 @@
 static const char *TAG = "aht10_sense";
 
 static aht_t s_dev;
+/* Not every unit has an AHT10 fitted. Set only by a successful init: without
+ * it, reads return straight away instead of retrying a dead bus (~4 s per
+ * read, long enough to make a slave miss its status reply window). */
+static bool s_present;
 
 /* CONFIG_AHT10_SENSE_I2C_ADDR_VCC is a bool Kconfig option -- ESP-IDF only
  * #defines it (to 1) when enabled, leaving it completely undefined (not 0)
@@ -44,9 +49,12 @@ esp_err_t aht10_sense_init(void) {
 
     err = aht_init(&s_dev);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "aht_init failed: %s", esp_err_to_name(err));
+        ESP_LOGW(TAG, "No AHT10 answering (%s): ambient temperature/humidity disabled until reboot",
+                 esp_err_to_name(err));
+        aht_free_desc(&s_dev);
         return err;
     }
+    s_present = true;
 
     bool calibrated = false;
     aht_get_status(&s_dev, NULL, &calibrated);
@@ -60,9 +68,14 @@ esp_err_t aht10_sense_init(void) {
     return ESP_OK;
 }
 
+bool aht10_sense_present(void) {
+    return s_present;
+}
+
 esp_err_t aht10_sense_read(float *temperature_c, float *humidity_pct) {
     *temperature_c = 0;
     *humidity_pct = 0;
+    if (!s_present) return ESP_ERR_NOT_FOUND;
     esp_err_t err = aht_get_data(&s_dev, temperature_c, humidity_pct);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "AHT10 read failed: %s", esp_err_to_name(err));
