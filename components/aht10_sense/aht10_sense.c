@@ -58,7 +58,16 @@ static esp_err_t bring_up(void) {
         return err;
     }
 
+    /* aht_init() sends the AHT1x calibrate command (0xE1). Some sensors sold
+     * as AHT10 (AHT20-family chips, or ones already calibrated at the
+     * factory) NACK it but measure fine, so a failure here isn't "absent":
+     * whether a measurement works is what decides. */
     err = aht_init(&s_dev);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "AHT10 rejected the calibrate command (%s); trying a measurement", esp_err_to_name(err));
+    }
+    float t, h;
+    err = aht_get_data(&s_dev, &t, &h);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "No AHT10 answering (%s): retrying in %d s", esp_err_to_name(err),
                  CONFIG_AHT10_SENSE_RETRY_MS / 1000);
@@ -68,14 +77,13 @@ static esp_err_t bring_up(void) {
     s_present = true;
 
     bool calibrated = false;
-    aht_get_status(&s_dev, NULL, &calibrated);
-    if (!calibrated) {
+    if (aht_get_status(&s_dev, NULL, &calibrated) == ESP_OK && !calibrated) {
         ESP_LOGW(TAG, "AHT10 reports uncalibrated -- readings may be inaccurate");
     }
 
-    ESP_LOGI(TAG, "AHT10 ready on I2C%d (SDA=%d, SCL=%d, addr=0x%02x)",
+    ESP_LOGI(TAG, "AHT10 ready on I2C%d (SDA=%d, SCL=%d, addr=0x%02x): %.1f C, %.1f %%RH",
              CONFIG_AHT10_SENSE_I2C_PORT, CONFIG_AHT10_SENSE_SDA_GPIO,
-             CONFIG_AHT10_SENSE_SCL_GPIO, addr);
+             CONFIG_AHT10_SENSE_SCL_GPIO, addr, t, h);
     return ESP_OK;
 }
 
