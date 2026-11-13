@@ -21,6 +21,16 @@ config APP_STATUS_PERIOD_MS
     int "Master: publish its own status every (ms)"
     default 60000
 
+config APP_GPS_CHECK_PERIOD_MS
+    int "Master: check the NEO-6M's location every (ms)"
+    default 300000
+    help
+      The master checks its GPS at boot and then this often. The boot check
+      repeats every few seconds until the first fix (a cold start takes
+      ~30 s or more) or until this period has passed. A new or moved
+      location is published right away on the retained hello; the status
+      JSON carries the latest one.
+
 endmenu
 
 config CELLULAR_APN

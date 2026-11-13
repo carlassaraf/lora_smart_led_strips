@@ -24,6 +24,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
 #include "esp_log.h"
 #include "esp_event.h"
@@ -50,6 +51,7 @@
 #include "lora_link.h"
 #include "self_test.h"
 #include "unit_status.h"
+#include "gps.h"
 
 static const char *TAG = "app";
 
@@ -310,48 +312,135 @@ static void handle_scene_json(const char *payload) {
 /* Status                                                              */
 /* ------------------------------------------------------------------ */
 
-static void publish_unit_status(uint8_t unit, const lora_unit_status_t *st, int16_t rssi, int8_t snr) {
+/* ------------------------------------------------------------------ */
+/* Location (master: NEO-6M)                                           */
+/* ------------------------------------------------------------------ */
+
+#define GPS_BOOT_RECHECK_MS 5000
+#define GPS_MOVED_DEG       0.0005 /* ~50 m: less is the receiver's own jitter */
+
+/** Result of the last GPS check: what the hello and the status report. */
+typedef enum { GPS_ABSENT, GPS_NO_FIX, GPS_FIX } gps_state_t;
+static const char *const gps_state_names[] = { "absent", "no_fix", "fix" };
+static portMUX_TYPE s_loc_mux = portMUX_INITIALIZER_UNLOCKED;
+static gps_state_t s_gps_state = GPS_ABSENT;
+static bool s_loc_valid;   /* s_loc_lat/lon hold a checked fix (kept when later checks have none) */
+static double s_loc_lat, s_loc_lon;
+static uint8_t s_gps_sats;
+
+static bool get_location(double *lat, double *lon) {
+  taskENTER_CRITICAL(&s_loc_mux);
+  bool valid = s_loc_valid;
+  *lat = s_loc_lat;
+  *lon = s_loc_lon;
+  taskEXIT_CRITICAL(&s_loc_mux);
+  return valid;
+}
+
+/** @brief Location as JSON members: "lat":x,"lon":y (null when there's never been a fix). */
+static void location_json(char *buf, size_t len) {
+  double lat, lon;
+  if (get_location(&lat, &lon)) snprintf(buf, len, "\"lat\":%.6f,\"lon\":%.6f", lat, lon);
+  else snprintf(buf, len, "\"lat\":null,\"lon\":null");
+}
+
+/**
+ * @brief One GPS check: take the receiver's current position, if it has one.
+ * @return true if the location is new or moved (the hello needs republishing).
+ */
+static bool check_gps(void) {
+  gps_status_t g;
+  gps_get_status(&g);
+  gps_state_t state = !g.present ? GPS_ABSENT : g.fix ? GPS_FIX : GPS_NO_FIX;
+  bool changed = false;
+  taskENTER_CRITICAL(&s_loc_mux);
+  gps_state_t before = s_gps_state;
+  s_gps_state = state;
+  s_gps_sats = g.sats;
+  if (state == GPS_FIX && (!s_loc_valid || fabs(g.lat - s_loc_lat) > GPS_MOVED_DEG ||
+                           fabs(g.lon - s_loc_lon) > GPS_MOVED_DEG)) {
+    s_loc_lat = g.lat;
+    s_loc_lon = g.lon;
+    s_loc_valid = true;
+    changed = true;
+  }
+  taskEXIT_CRITICAL(&s_loc_mux);
+  if (changed) {
+    ESP_LOGI(TAG, "GPS location %.6f,%.6f (%u satellites)", g.lat, g.lon, g.sats);
+  } else if (state != before) {
+    ESP_LOGI(TAG, "GPS: %s (%u satellites)", state == GPS_ABSENT ? "no NEO-6M answering" : gps_state_names[state],
+             g.sats);
+  }
+  return changed;
+}
+
+/* ------------------------------------------------------------------ */
+
+static void publish_unit_status(uint8_t unit, const lora_unit_status_t *st, int16_t rssi, int8_t snr,
+                                const char *extra) {
   char topic[CELLULAR_TOPIC_MAX];
   status_topic(topic, sizeof(topic), unit);
-  char json[768];
-  unit_status_to_json(json, sizeof(json), s_id->inst, s_id->group, unit, st, rssi, snr);
+  char json[896];
+  unit_status_to_json(json, sizeof(json), s_id->inst, s_id->group, unit, st, rssi, snr, extra);
   cellular_mqtt_publish_raw(topic, json, 1, true);
 }
 
 static void publish_own_status(void) {
   lora_unit_status_t st;
   unit_status_build(&st);
-  publish_unit_status(0, &st, 0, 0);
+  char loc[64], extra[128];
+  location_json(loc, sizeof(loc));
+  taskENTER_CRITICAL(&s_loc_mux);
+  gps_state_t state = s_gps_state;
+  unsigned sats = s_gps_sats;
+  taskEXIT_CRITICAL(&s_loc_mux);
+  snprintf(extra, sizeof(extra), "\"gps\":\"%s\",\"gps_sats\":%u,%s", gps_state_names[state], sats, loc);
+  publish_unit_status(0, &st, 0, 0, extra);
 }
 
 static void publish_hello(void) {
   char topic[CELLULAR_TOPIC_MAX];
   snprintf(topic, sizeof(topic), "%s/%u/%u/0/hello", CONFIG_APP_TOPIC_PREFIX, s_id->inst, s_id->group);
-  double lat = 0, lon = 0;
-  bool fix = cellular_get_location(&lat, &lon);
   char loc[64];
-  if (fix) snprintf(loc, sizeof(loc), "%.6f,\"lon\":%.6f", lat, lon);
-  else strcpy(loc, "null,\"lon\":null");
+  location_json(loc, sizeof(loc));
   char json[384];
   snprintf(json, sizeof(json),
            "{\"inst\":%u,\"group\":%u,\"hwid\":\"%s\",\"imei\":\"%s\",\"fw\":\"%s\",\"leds\":%u,"
-           "\"frames_version\":%lu,\"frames_crc\":\"%08lx\",\"lat\":%s,\"lora_freq_hz\":%lu}",
+           "\"frames_version\":%lu,\"frames_crc\":\"%08lx\",%s,\"lora_freq_hz\":%lu}",
            s_id->inst, s_id->group, identity_hwid(), cellular_imei(), esp_app_get_description()->version,
            s_id->leds, (unsigned long)frame_partition_version(), (unsigned long)frame_partition_crc(), loc,
            (unsigned long)lora_link_frequency_hz());
   cellular_mqtt_publish_raw(topic, json, 1, true);
 }
 
-/** @brief Master housekeeping: own status every APP_STATUS_PERIOD_MS, clock source flag. */
+/**
+ * @brief Master housekeeping: own status every APP_STATUS_PERIOD_MS, GPS
+ *        check at boot and every APP_GPS_CHECK_PERIOD_MS, clock source flag.
+ */
 static void master_task(void *arg) {
   (void)arg;
   int64_t next_status = 0;
+  int64_t next_gps = 0; /* boot check: right away, then every GPS_BOOT_RECHECK_MS until a fix */
+  bool hello_owed = false;
   while (1) {
     lora_link_set_clock_is_utc(cellular_time_synced());
     int64_t now = esp_timer_get_time() / 1000;
-    if (cellular_mqtt_ready() && now >= next_status) {
-      publish_own_status();
-      next_status = now + CONFIG_APP_STATUS_PERIOD_MS;
+    if (now >= next_gps) {
+      hello_owed |= check_gps();
+      double lat, lon;
+      bool boot_window = now < CONFIG_APP_GPS_CHECK_PERIOD_MS;
+      next_gps = now + (boot_window && !get_location(&lat, &lon) ? GPS_BOOT_RECHECK_MS : CONFIG_APP_GPS_CHECK_PERIOD_MS);
+    }
+    if (cellular_mqtt_ready()) {
+      /* Without MQTT, the hello published on connect carries the location anyway. */
+      if (hello_owed) publish_hello();
+      hello_owed = false;
+      if (now >= next_status) {
+        publish_own_status();
+        next_status = now + CONFIG_APP_STATUS_PERIOD_MS;
+      }
+    } else {
+      hello_owed = false;
     }
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -461,7 +550,7 @@ static void on_lora_event(void *arg, esp_event_base_t base, int32_t id, void *ev
       break;
     case LORA_EVENT_STATUS: {
       const lora_status_event_t *ev = (const lora_status_event_t *)event_data;
-      publish_unit_status(ev->unit, &ev->status, ev->rssi_dbm, ev->snr_db);
+      publish_unit_status(ev->unit, &ev->status, ev->rssi_dbm, ev->snr_db, NULL);
       break;
     }
     case LORA_EVENT_UNIT_OFFLINE: {
@@ -514,6 +603,7 @@ static void start_master(void) {
   cellular_set_sms_cmd_handler(on_sms_cmd);
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
   cellular_init(&config);
+  gps_init(); /* optional: without a NEO-6M the location stays null */
   xTaskCreate(master_task, "master_task", 4096, NULL, 4, NULL);
 }
 

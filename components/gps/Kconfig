@@ -1,0 +1,33 @@
+menu "GPS (u-blox NEO-6M)"
+
+    config GPS_UART_NUM
+        int "UART port"
+        default 2
+        range 1 2
+        help
+            UART0 is the serial console and UART1 is the A7670 modem
+            (esp_modem's default), so the NEO-6M gets UART2.
+
+    config GPS_RX_GPIO
+        int "ESP32 RX GPIO (wired to the NEO-6M's TX)"
+        default 34
+        help
+            GPIO34 is input-only, which is all an RX pin needs. It has no
+            internal pull-up: with no NEO-6M fitted it floats, and the
+            NMEA checksum throws away whatever noise it picks up.
+
+    config GPS_TX_GPIO
+        int "ESP32 TX GPIO (wired to the NEO-6M's RX)"
+        default 16
+        help
+            Not used to send anything today: the NEO-6M's default output
+            (NMEA at 9600 baud, 1 Hz) is all the firmware needs. Wired so
+            the receiver can be configured later without a board change.
+
+    config GPS_BAUD
+        int "Baud rate"
+        default 9600
+        help
+            The NEO-6M's factory default.
+
+endmenu

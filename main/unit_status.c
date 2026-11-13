@@ -78,7 +78,7 @@ static void json_safe(char *dst, size_t len, const char *src, size_t src_max) {
 }
 
 int unit_status_to_json(char *buf, size_t len, uint16_t inst, uint16_t group, uint8_t unit,
-                        const lora_unit_status_t *st, int16_t heard_rssi, int8_t heard_snr) {
+                        const lora_unit_status_t *st, int16_t heard_rssi, int8_t heard_snr, const char *extra) {
   char fw[sizeof(st->fw) + 1], err[sizeof(st->last_error) + 1];
   json_safe(fw, sizeof(fw), st->fw, sizeof(st->fw));
   json_safe(err, sizeof(err), st->last_error, sizeof(st->last_error));
@@ -89,7 +89,7 @@ int unit_status_to_json(char *buf, size_t len, uint16_t inst, uint16_t group, ui
     "\"power_mv\":%d,\"power_ma\":%ld,\"temp_c\":%.1f,\"aht_temp_c\":%.1f,\"aht_hum\":%.1f,"
     "\"out\":%d,\"gate\":%d,\"ovr\":%d,\"synced\":%d,"
     "\"rssi_from_master\":%d,\"snr_from_master\":%d,\"rssi_at_master\":%d,\"snr_at_master\":%d,"
-    "\"uptime_s\":%lu,\"clock_corr_ms\":%d,\"last_error\":\"%s\"}",
+    "\"uptime_s\":%lu,\"clock_corr_ms\":%d,\"last_error\":\"%s\"%s%s}",
     inst, group, unit, unit == 0 ? "master" : "slave",
     st->hwid[0], st->hwid[1], st->hwid[2], st->hwid[3], st->hwid[4], st->hwid[5], fw,
     (unsigned long)st->state_version,
@@ -98,7 +98,7 @@ int unit_status_to_json(char *buf, size_t len, uint16_t inst, uint16_t group, ui
     (st->flags & LORA_STATUS_FLAG_OUT) ? 1 : 0, (st->flags & LORA_STATUS_FLAG_GATE) ? 1 : 0,
     (st->flags & LORA_STATUS_FLAG_OVR) ? 1 : 0, (st->flags & LORA_STATUS_FLAG_SYNCED) ? 1 : 0,
     st->rssi_dbm, st->snr_db, heard_rssi, heard_snr,
-    (unsigned long)st->uptime_s, st->clock_correction_ms, err);
+    (unsigned long)st->uptime_s, st->clock_correction_ms, err, extra ? "," : "", extra ? extra : "");
 }
 
 int unit_status_offline_json(char *buf, size_t len, uint16_t inst, uint16_t group, uint8_t unit) {
