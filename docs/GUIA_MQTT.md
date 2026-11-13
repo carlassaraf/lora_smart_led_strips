@@ -210,7 +210,8 @@ Las unidades esclavas que no existen simplemente nunca responden, y no se
 publica nada por ellas.
 
 **Tiempos.** Sin ningún comando, el maestro publica su propio status cada
-1 min (`APP_STATUS_PERIOD_MS`). También hace un pase de lista 15 s después
+1 min (`APP_STATUS_PERIOD_MS`). Chequea su GPS al arrancar (cada 5 s hasta
+el primer fix) y después cada 5 min (`APP_GPS_CHECK_PERIOD_MS`). También hace un pase de lista 15 s después
 de arrancar, luego cada 1 min (`LORA_ROLLCALL_MS`), y en cada conexión MQTT.
 
 **`NET0`.** Después de `NET0` al maestro solo se llega por SMS: `NET1` tiene
@@ -292,7 +293,8 @@ el loop, el frame que se ve en este momento es otro.
  "power_mv":1684,"power_ma":1260,"temp_c":0.0,"aht_temp_c":24.0,"aht_hum":65.9,
  "out":1,"gate":1,"ovr":0,"synced":1,
  "rssi_from_master":0,"snr_from_master":0,"rssi_at_master":0,"snr_at_master":0,
- "uptime_s":30089,"clock_corr_ms":0,"last_error":""}
+ "uptime_s":30089,"clock_corr_ms":0,"last_error":"",
+ "gps":"fix","gps_sats":7,"lat":-34.603700,"lon":-58.381600}
 ```
 
 | Campo | Significado / qué revisar |
@@ -316,6 +318,9 @@ el loop, el frame que se ve en este momento es otro.
 | `uptime_s` | Segundos desde el arranque |
 | `clock_corr_ms` | Esclavo: última corrección de reloj aplicada. Valores chicos son normales |
 | `last_error` | Último comando rechazado o falla (hasta 47 caracteres). Vacío = ninguno |
+| `gps` | **Solo maestro.** Resultado del último chequeo de GPS: `fix`, `no_fix` (el NEO-6M responde pero todavía no tiene posición) o `absent` (no responde ningún NEO-6M) |
+| `gps_sats` | **Solo maestro.** Satélites que usa el NEO-6M |
+| `lat`, `lon` | **Solo maestro.** Última posición chequeada. Se mantiene si un chequeo posterior no tiene fix; `null` hasta el primer fix desde que arrancó |
 
 Considerar un RSSI por debajo de unos −110 dBm como enlace débil. Estos
 mensajes son retenidos, así que el broker conserva el último status incluso
@@ -329,8 +334,11 @@ de una unidad que ya desapareció. Revisar `uptime_s` y el flag `online`.
  "lora_freq_hz":915200000}
 ```
 
-Se publica, retenido, en cada conexión MQTT de un maestro. `lat` y `lon`
-son `null` si no hubo fix de GPS al arrancar. `lora_freq_hz` es el canal
+Se publica, retenido, en cada conexión MQTT de un maestro, y otra vez cuando
+un chequeo de GPS encuentra una posición nueva (el primer fix, o un
+movimiento de más de unos 50 m). `lat` y `lon` vienen del NEO-6M del maestro
+y son `null` hasta que consigue un fix después de arrancar (o siempre, en un
+maestro sin NEO-6M). `lora_freq_hz` es el canal
 LoRa del grupo.
 
 ### 5.4 `<p>/<inst>/log`

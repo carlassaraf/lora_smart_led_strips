@@ -204,7 +204,8 @@ call takes up to about 30 s. Statuses arrive one by one. Slave units that
 don't exist simply never answer, and nothing is published for them.
 
 **Timing.** Without any command, the master publishes its own status every
-minute (`APP_STATUS_PERIOD_MS`). It also starts a roll call 15 s after boot,
+minute (`APP_STATUS_PERIOD_MS`). It checks its GPS at boot (every 5 s until
+the first fix) and then every 5 min (`APP_GPS_CHECK_PERIOD_MS`). It also starts a roll call 15 s after boot,
 every minute after that (`LORA_ROLLCALL_MS`), and on every MQTT connect.
 
 **`NET0`.** After `NET0` the master can only be reached by SMS: `NET1` must
@@ -285,7 +286,8 @@ frame showing now is different.
  "power_mv":1684,"power_ma":1260,"temp_c":0.0,"aht_temp_c":24.0,"aht_hum":65.9,
  "out":1,"gate":1,"ovr":0,"synced":1,
  "rssi_from_master":0,"snr_from_master":0,"rssi_at_master":0,"snr_at_master":0,
- "uptime_s":30089,"clock_corr_ms":0,"last_error":""}
+ "uptime_s":30089,"clock_corr_ms":0,"last_error":"",
+ "gps":"fix","gps_sats":7,"lat":-34.603700,"lon":-58.381600}
 ```
 
 | Field | Meaning / what to check |
@@ -309,6 +311,9 @@ frame showing now is different.
 | `uptime_s` | Seconds since boot |
 | `clock_corr_ms` | Slave: last clock correction applied. Small values are normal |
 | `last_error` | Most recent rejected command or fault (up to 47 characters). Empty = none |
+| `gps` | **Master only.** Last GPS check: `fix`, `no_fix` (NEO-6M answering, no position yet) or `absent` (no NEO-6M answering) |
+| `gps_sats` | **Master only.** Satellites the NEO-6M is using |
+| `lat`, `lon` | **Master only.** Latest checked position. Kept when a later check has no fix; `null` until the first fix since boot |
 
 Treat RSSI below about −110 dBm as a weak link. These messages are retained,
 so the broker keeps the last status even for a unit that has since
@@ -322,8 +327,10 @@ disappeared. Check `uptime_s` and the `online` flag.
  "lora_freq_hz":915200000}
 ```
 
-Published, retained, on every MQTT connect of a master. `lat` and `lon` are
-`null` without a GPS fix at boot. `lora_freq_hz` is the group's LoRa channel.
+Published, retained, on every MQTT connect of a master, and again whenever a
+GPS check finds a new position (the first fix, or a move of more than about
+50 m). `lat` and `lon` come from the master's NEO-6M and are `null` until it
+gets a fix after boot (or always, on a master without a NEO-6M). `lora_freq_hz` is the group's LoRa channel.
 
 ### 5.4 `<p>/<inst>/log`
 

@@ -97,7 +97,7 @@ regardless of which internal task triggered it.
 | State | Does | Advances to `CONNECT`/`MQTT` when | Falls back to `TEARDOWN`/`CREATE_DCE` when |
 |---|---|---|---|
 | `SV_CREATE_DCE` | Builds the PPP netif + DTE/DCE (`esp_modem_new_dev`, SIM7600 personality); disables modem command echo | DCE created → `SV_CONNECT` | Either call fails → log, delay 5s, retry |
-| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); runs the boot sequence (GPS fix, then the "Device booted up" SMS once registered, §3.6.2) and sends any pending giving-up SMS notification; parks here (holding off dialing data) only until the GPS side resolves; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
+| `SV_CONNECT` | Logs signal/registration state; runs `check_sms()` (free — no live session to disturb yet); sends the one-time "Device booted up" SMS once registered (§3.6.2) and any pending giving-up SMS notification; then if data is disabled (compile-time or runtime), parks here indefinitely re-checking SMS every 5s; otherwise dials `ESP_MODEM_MODE_DATA` and waits for an IP lease | `BIT_PPP_GOT_IP` → `SV_MQTT` | Timeout, `BIT_PPP_LOST_IP`, or `set_mode(DATA)` failing → `SV_TEARDOWN` |
 | `SV_MQTT` | Starts esp-mqtt; waits (bounded) for the subscribe ack; sends a pending "connection restored" notification if one is armed; blocks **indefinitely** until the connection is actually lost | (stays here — `READY`/`MQTT_DATA` are posted from `mqtt_event_handler` without a state change) | `start_mqtt()` failing, no subscribe ack in time, `BIT_MQTT_LOST`, or `BIT_PPP_LOST_IP` → `SV_TEARDOWN` |
 | `SV_TEARDOWN` | Stops MQTT, back to `COMMAND` mode. If this teardown was self-inflicted (§3.7), retries immediately without counting it as a failure. Otherwise increments the failure counter, decides retry-vs-reset (§3.4) | n/a | `s_failures < CELLULAR_RECONNECT_MAX_ATTEMPTS` → retry `SV_CONNECT` (3s delay). Otherwise reset the modem and → `SV_CREATE_DCE` |
 
@@ -213,7 +213,7 @@ SMS — this is the intended failure mode it covers, not a redundant nicety.
 
 | Event | Text | Sent from | Notes |
 |---|---|---|---|
-| Boot | `Device booted up. FW v<version>. Location: https://maps.google.com/?q=<lat>,<lon>` (or `...GPS: unavailable` / `...GPS: timed out`, or just `Device booted up. FW v<version>.` with `CELLULAR_GPS_BOOT_ENABLE` off) | `SV_CONNECT`, before dialing data | See §3.6.2. Waits for network registration (up to 30 s) and tries up to 3 sends, 5 s apart. If it still fails, the next `SV_CONNECT` pass (any later reconnect) tries again. Never sent once data is up. |
+| Boot | `Device booted up. FW v<version>.` (no location: it goes over MQTT, from the NEO-6M, §3.6.2) | `SV_CONNECT`, before dialing data | See §3.6.2. Waits for network registration (up to 30 s) and tries up to 3 sends, 5 s apart. If it still fails, the next `SV_CONNECT` pass (any later reconnect) tries again. Never sent once data is up. |
 | Connected | `MQTT connected` | `SV_MQTT`, right after the subscribe ack | **Only after a recovery** from a real loss (`s_connected_notified` starts true, and is reset to false only when `CELLULAR_EVENT_LOST` fires). Costs one deliberate PPP blip right after (§3.7): sending it requires leaving DATA mode. |
 | Lost | `Connection lost` | `SV_TEARDOWN`, when `CELLULAR_EVENT_LOST` fires | Gated on `s_ever_connected` (§3.6.1) so it never fires for the initial post-boot connection attempts. |
 | Giving up | `Still offline after repeated reconnect/reset attempts, retrying` | Next `SV_CONNECT` pass after `CELLULAR_EVENT_ERROR` | Retried on every pass until it goes out. |
@@ -252,64 +252,32 @@ true — a device still trying to get online for the first time after a power
 cycle isn't *losing* anything, and used to send a confusing "Connection
 lost" text before it had ever connected once.
 
-#### 3.6.2 Boot-time GPS fix (`run_boot_sequence()`)
+#### 3.6.2 Boot SMS and location (`run_boot_sequence()`)
 
-When `CONFIG_CELLULAR_GPS_BOOT_ENABLE` is on (the default), the one-time
-"Device booted up" SMS carries a Google-Maps link for wherever the device
-was powered on. Getting a GNSS fix is slow (real cold starts run tens of
-seconds to a couple of minutes) and requires `COMMAND` mode the whole
-time, which conflicts with a live `DATA`/MQTT session — so this only ever
-runs *before* the first data dial, entirely inside `SV_CONNECT`'s existing
-free `COMMAND`-mode window, never once connected:
+`run_boot_sequence()` sends the one-time "Device booted up. FW v<version>."
+SMS from `SV_CONNECT`'s free `COMMAND`-mode window, once the modem is
+registered (waits up to 30 s, 3 attempts 5 s apart), and never holds up
+dialing data on the send succeeding: if it fails, the next `SV_CONNECT` pass
+(any later reconnect) tries again.
 
-- `acquire_boot_gps()` advances one step per `SV_CONNECT` pass: first call
-  sends `AT+CGNSSPWR=1` (powers the GNSS engine on); every call after that
-  polls `AT+CGPSINFO`, until either a fix lands or
-  `CELLULAR_GPS_FIX_TIMEOUT_MS` (default 45s, timed from the power-on, not a
-  poll count — so it means what it says regardless of how long each pass
-  actually takes) elapses. Either way it powers the GNSS engine back off
-  (`AT+CGNSSPWR=0`) the moment it's done — it's only ever needed for this
-  one boot-time attempt. The default is kept comfortably under
-  `frame_mngr`'s own `DISCONNECTED_FALLBACK_MS` (60s) — see the note below.
-  If `AT+CGNSSPWR=1` itself fails, `s_boot_gps_pwr_failed` is set so
-  `send_boot_notification_now()` can tell that apart from a plain timeout in
-  the boot SMS ("GPS: unavailable" vs "GPS: timed out") — both leave
-  `s_boot_gps_location` empty, but only one means GNSS was never actually
-  polled, which is worth knowing without serial log access.
-- `run_boot_sequence()` wraps that: once `acquire_boot_gps()` is done (fix or
-  timeout), it makes one best-effort attempt at the SMS via
-  `send_boot_notification_now()` and returns immediately either way. Unlike
-  the GPS fix itself, the *send* succeeding is not required before
-  `SV_CONNECT` proceeds — a SIM with no SMS service, or a modem not yet
-  registered, has nothing to do with whether the data connection should
-  dial. If the send fails here, `s_boot_notified` stays `false` and
-  `attempt_boot_notification()` (called from `notify_connected_if_pending()`,
-  §3.6) picks it back up every ~5s once MQTT is up, same fallback as before
-  this feature existed.
-- `SV_CONNECT` holds off dialing data (`vTaskDelay(3s)`, loop back) only for
-  as long as `run_boot_sequence()` returns `false` — i.e. only while the GPS
-  fix is still being polled. So first connect, and therefore MQTT coming up,
-  is delayed by roughly however long the GPS fix (or its timeout) takes, but
-  never by SMS delivery flakiness on top of that. This is deliberate: doing
-  it any other way would mean either blocking the whole task for the GPS
-  wait in one go (bad — `check_sms` would go unserviced that whole time), or
-  trying to piggyback the fix onto `notify_connected_if_pending()` (§3.6) the
-  way the plain boot notification used to, which only gets
-  `CONNECTED_NOTIFY_MAX_ATTEMPTS` (3) forced reconnects once data is already
-  up — nowhere near enough for a real fix, and each attempt costs a
-  disruptive live-session teardown to boot.
-- **RGB strip interaction**: `frame_mngr` shows a "still connecting"
-  indicator overlay on the strips from boot until `frame_mngr_set_link_up()`
-  fires (on `CELLULAR_EVENT_READY`, i.e. once MQTT is actually up), falling
-  back to normal looping after `DISCONNECTED_FALLBACK_MS` (60s) regardless.
-  Because the GPS wait sits *before* the data dial, it directly delays that
-  link-up signal — this is why `CELLULAR_GPS_FIX_TIMEOUT_MS` defaults well
-  under 60s: even a full GPS timeout leaves headroom for the PPP dial + MQTT
-  connect to still land before the strips would have given up and resumed
-  on their own anyway. A board with no GNSS antenna wired up
-  (`CELLULAR_GPS_BOOT_ENABLE=n` skips GNSS entirely and sends plain
-  `Device booted up` as soon as the modem is registered) never pays this
-  wait at all.
+Up to 2.1.x the A7670's own GNSS added a location to this SMS, holding off
+the first data dial for up to 45 s while it polled `AT+CGPSINFO` (GNSS is
+only queryable in `COMMAND` mode). It rarely got a fix in that window, and
+none afterwards. Since 2.2.0 the location comes from a u-blox NEO-6M on its
+own UART (§12.14, `components/gps`), which works while MQTT is up; `cellular`
+no longer touches GNSS, and data dials as soon as the modem is ready.
+
+**Location checks (master).** `gps` runs a reader task that parses the
+NEO-6M's NMEA output (`$GxRMC` for position and fix, `$GxGGA` for satellite
+count; checksum verified, so a floating RX line with no receiver fitted
+reads as "absent"). `master_task` checks it at boot (every 5 s until the
+first fix, for up to `APP_GPS_CHECK_PERIOD_MS`) and then every
+`APP_GPS_CHECK_PERIOD_MS` (5 min). A check with a fix that is the first, or
+more than ~50 m from the last one, republishes the retained `hello`; a check
+without a fix keeps the previous position. The master's status JSON carries
+`gps` (`fix`/`no_fix`/`absent`), `gps_sats`, `lat`, `lon`. The NEO-6M is
+optional: without one, `lat`/`lon` stay `null` and `id check` reports
+`gps` as absent without failing.
 
 ### 3.7 Self-inflicted disconnects (`s_deliberate_suspend`)
 
@@ -997,8 +965,9 @@ load-bearing for understanding the design.
   set or fix them later, and stays enabled in production.
 - **No leader**: every master receives the backend's orders for its
   installation directly, on one shared topic (§12.8).
-- The master gets a GPS fix at boot and reports it (the fitted A7670 has
-  GNSS; tested).
+- The master reads its location from a u-blox NEO-6M (UART2, RX GPIO34,
+  TX GPIO16) at boot and every 5 min, and reports it (§3.6.2). Optional:
+  a master without one reports no location.
 - LED variants: **3 strips × 100 LEDs** or **3 strips × 300 LEDs**, rendered
   from the same `frames` partition contents.
 - `frame_mngr` keeps its commands and visual behaviour (its timekeeping
@@ -1229,7 +1198,8 @@ then the manager needs a managed host too.
 
 Each master, once MQTT is up, publishes a retained `hello` on
 `columna/<inst>/<group>/0/hello`: `hwid`, IMEI, fw version, frames CRC,
-GPS fix (or `null`), LED variant. That's how the backend learns about a
+GPS position (or `null`; republished when the GPS finds a new one), LED
+variant. That's how the backend learns about a
 new group: there's no need to register it beforehand. The backend flags
 anything odd: a new `hwid` for a known identity (a replacement, or a
 mistake), or a master far from the rest of its installation (a kit
@@ -1916,13 +1886,13 @@ On each group's own channel, so groups update in parallel:
 | Component | Change |
 |---|---|
 | `main` | Role-aware boot (§12.14). Masters: numbered orders from MQTT → `frame_mngr` (rules in §12.8) → scene → `lora_link` + retained `scene` topic; newer scenes from the backbone adopted directly. Slaves: scenes from `lora_link` → `frame_mngr`. SMS orders forwarded to the manager, or numbered locally without data. Maintenance handlers (per-unit `STA`). MQTT config from `identity` instead of `CONFIG_DEVICE_ID`. |
-| `cellular` | `mqtts://` + cert bundle; multiple subscriptions; 512-byte payloads; Last Will; getters for the boot GPS fix and IMEI; client ID and credentials at runtime; `build_status_report*()` move to `status`. Never initialized on slaves. |
+| `cellular` | `mqtts://` + cert bundle; multiple subscriptions; 512-byte payloads; Last Will; IMEI getter; client ID and credentials at runtime; `build_status_report*()` move to `status`. Never initialized on slaves. |
 | `frame_mngr` | Same commands and behaviour. **Timekeeping reworked** to derive animations from a clock (§12.10). **Deterministic**: no `esp_random()`, handlers evaluated at the order's `at`, `CLR` snapshot carried in the scene (§12.8). New scene API + scene-changed callback. Static-assert change (§12.6). |
 | `rgb_strip` | LED count at init; buffers sized for 300; ×3 pixel upscaling. |
 | `frame_partition` | Two frames slots (A/B) with a self-describing header (count, version, CRC32) instead of the NVS frame count; active slot in `nvs`, CRC check with fallback at boot; write into the inactive slot for OTA (§12.11, §12.12.4). |
 | `led_indicator`, `luminaria_input`, sensors | No change. |
 | `partitions.csv`, `sdkconfig.defaults`, `tools/` | New layout (§12.11), rollback, signed-app verification; `build_frames_blob.py` adds the frames header; a flashing-station script (CSV → `identity` image → flash → `id check` → sticker text + log), §12.3.2 |
-| New | `identity` (+ serial shell), `sx127x`, `lora_link`, `status` (§12.2) |
+| New | `identity` (+ serial shell), `sx127x`, `lora_link`, `status` (§12.2), `gps` (NEO-6M, §3.6.2) |
 | Backend (`mqtt-app`) | VPS with Docker Compose: Mosquitto + installation manager (§12.4.2). The manager numbers and stamps every order (§12.8), publishes the active logic version and drives rollouts (§12.12), serves signed firmware and frames images, and keeps an inventory learned from `hello`/status. The kiosk controls installations through the manager and reads status from JSON topics (§12.9). |
 | `CONFIG_DEVICE_ID` | Retired: one binary can't carry a per-device ID. The MQTT client ID becomes `columna-<inst>-<group>-<unit>`, and `message_prefix()` uses `7/G03/U12`. |
 
@@ -1945,6 +1915,7 @@ if (identity_provisioned()) {
 if (identity_role() == ROLE_MASTER) {
   cellular_init(&config);              // config built from identity, not Kconfig
   esp_event_handler_register(CELLULAR_EVENT, ESP_EVENT_ANY_ID, on_cellular_event, NULL);
+  gps_init();                          // NEO-6M, optional (§3.6.2)
 }
 ```
 
@@ -1958,12 +1929,14 @@ Pin map (this iteration, ESP32-WROOM-32D dev kit):
 | 2 | RFM95 RESET (strapping pin, §12.7) |
 | 4 | `luminaria_input` |
 | 12 / 13 / 14 / 15 | RFM95 MISO / MOSI / SCK / CS (12 and 15 are strapping pins, §12.7) |
+| 16 / 34 | NEO-6M GPS: ESP32 TX / RX (UART2; 34 is input-only; masters only) |
 | 18 / 19 | A7670 UART TX / RX |
 | 21 / 22 | AHT10 SDA / SCL |
 | 25 / 26 / 27 | RGB strips |
+| 32 | RFM95 DIO0 |
 | 33 | `led_indicator` |
 | 36 / 39 | `power_sense` / `temp_sense` ADC |
-| Free | 5, 16, 17, 23, 32, 34, 35 |
+| Free | 5, 17, 23, 35 (1/3 are the serial console, 6-11 the module's flash) |
 
 ### 12.15 Open questions
 
@@ -1992,7 +1965,8 @@ Decided:
 - No leader: masters execute the manager's numbered orders directly
   (§12.8).
 - The serial shell stays enabled in production (§12.3.2).
-- The fitted A7670 has GNSS (tested).
+- Location comes from a u-blox NEO-6M on the master (§3.6.2); the A7670's
+  own GNSS is no longer used.
 - Secrets: fleet-wide, built into the firmware (§12.3.3, option A).
 - Largest planned installation: a ~10 km street of ~500 devices (~20
   groups); plazas are smaller. Backbone slots and the clock tree are sized
@@ -2035,11 +2009,12 @@ each feature in its own commit:
 | Partition table (§12.11), rollback | `partitions.csv`, `sdkconfig.defaults` | Rollback is enabled; the app marks itself valid once MQTT is up (master) or its master is heard (slave). |
 | A/B frames slots with header (§12.11) | `components/frame_partition`, `tools/build_frames_blob.py` | The frame count now comes from the image header, not NVS (§6 is superseded). Write/validate/activate API exists; nothing calls it yet (frames OTA). |
 | LED variants (§12.6) | `components/rgb_strip` | ×3 upscaling at output. |
-| Flash-time identity + shell (§12.3) | `components/identity`, `main/self_test.c` | `id show/set/check/erase`, writes only in the first 60 s. `id check`: identity, radio, DIO0, frames, modem vs role. |
+| Flash-time identity + shell (§12.3) | `components/identity`, `main/self_test.c` | `id show/set/check/erase`, writes only in the first 60 s. `id check`: identity, radio, DIO0, frames, modem vs role, GPS (informational). |
 | RFM95 driver (§12.7) | `components/sx127x` | DIO0 interrupt on GPIO32 (tested at boot, polling fallback), PA_BOOST, NRESET released to high-Z. |
 | Deterministic, clock-based rendering (§12.8, §12.10) | `components/frame_mngr` | Scenes, numbered orders with apply time, adopt/replicate state, loop picks hashed from installation + version. FreeRTOS tick raised to 1 kHz. |
 | Group protocol (§12.5 group part, §12.7, §12.9) | `components/lora_link` | Beacon + scene ×3, clock alignment, roll call, offline detection, MIC + replay protection. **Interim:** group G uses channel `(G-1) mod 8` (masters don't pick channels yet). |
-| MQTT plumbing (§12.4.3) | `components/cellular` | 512-byte payloads, multiple subscriptions, retained delivery, Last Will, persistent session, GPS/IMEI getters, SMS hook, smooth SNTP. |
+| MQTT plumbing (§12.4.3) | `components/cellular` | 512-byte payloads, multiple subscriptions, retained delivery, Last Will, persistent session, IMEI getter, SMS hook, smooth SNTP. |
+| Master location (§3.6.2) | `components/gps`, `main/main.c` | NEO-6M NMEA on UART2 (RX GPIO34, TX GPIO16, 9600 baud). Checked at boot and every 5 min; `hello` + status JSON. Optional. |
 | Installation app (§12.8, §12.9) | `main/` | Order rules, scene relay + retained scene, JSON status, hello/online, SMS routing, `NET0/1` on the master's maintenance topic. **Interim:** an order gap is logged and applied anyway (no neighbour to catch up from in a one-group installation). Orders whose `at` isn't usable (master's clock not synced yet) apply at local now + lead. |
 | Flashing station and tests | `tools/` | `make_release.py`, `flash_unit.py`, `test_boot_cycles.py`, `test_installation.py` (stand-in for the installation manager). Operator guide: `docs/GUIA_GRABACION_Y_PRUEBAS.md`. |
 | Backend changes | `docs/BACKEND_CHANGES.md` | What `mqtt-app` needs: installation manager with numbering, topic routing, JSON status. |
