@@ -162,6 +162,7 @@ CHECK radio=OK version=0x12
 CHECK dio0=OK gpio=32 interrupts
 CHECK frames=OK count=23 ...
 CHECK modem=OK answered imei=...
+CHECK gps=OK present, no fix yet sats=0
 CHECK result=PASS
 ```
 
@@ -172,6 +173,7 @@ CHECK result=PASS
 | `dio0` | El cable DIO0 entre la radio y la placa (GPIO32) | Revisar ese cable/soldadura. Anotalo y avisale al responsable |
 | `frames` | Que tenga las escenas grabadas | Volvé a grabarla |
 | `modem` | El master debe tener módem; un slave no | Revisar que sea la unidad correcta (¿le tocaba ser master?) |
+| `gps` | Solo informa, nunca da FAIL. En el master: `present` si el GPS (NEO-6M) responde, `absent` si no. En un slave dice `not used` | Si el master debería tener GPS y dice `absent`: revisar el cable del GPS (va al GPIO34). Bajo techo es normal `no fix` |
 
 ---
 

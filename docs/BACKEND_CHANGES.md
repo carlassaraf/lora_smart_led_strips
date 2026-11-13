@@ -38,7 +38,7 @@ numbers printed on each unit's sticker (unit 0 is the group's master).
 | `<p>/<inst>/cmd/in` | masters → backend | no | Raw order to be numbered: `{"cmds":["FRM5"],"src":"sms","from":"1/G01/U00"}` — a master forwards SMS orders here. |
 | `<p>/<inst>/scene` | masters → everyone | yes | `{"v":12,"at":…,"scene":"<hex>"}`: the current display state. The backend only reads `v` from it. |
 | `<p>/<inst>/<group>/<unit>/status` | masters → backend | yes | Unit status, JSON (§4). |
-| `<p>/<inst>/<group>/0/hello` | master → backend | yes | `{"inst","group","hwid","imei","fw","leds","frames_version","frames_crc","lat","lon","lora_freq_hz"}` on every connect. `lat`/`lon` are `null` without a GPS fix. |
+| `<p>/<inst>/<group>/0/hello` | master → backend | yes | `{"inst","group","hwid","imei","fw","leds","frames_version","frames_crc","lat","lon","lora_freq_hz"}` on every connect, and again when the master's GPS finds a new position (first fix, or a move of more than ~50 m). `lat`/`lon` come from the master's NEO-6M; `null` until its first fix since boot. |
 | `<p>/<inst>/<group>/0/online` | master → backend | yes | `"1"` while connected; the broker publishes `"0"` (Last Will) when the master disappears. |
 | `<p>/<inst>/<group>/<unit>/cmd` | backend → master | no | Maintenance for one unit: `STA` (fresh status), `ROL` (roll call of the whole group), `NET0`/`NET1` (unit 0 only: the master's data connection). |
 | `<p>/<inst>/log` | masters → backend | no | Human-readable log lines, prefixed `1/G01/U00 dd/mm/yyyy hh:mm:ss`. Keep showing these in the live log view. |
@@ -113,6 +113,7 @@ A unit that stops answering roll calls is published as
 | `power_ma`, `temp_c`, `aht_*` | Same sensor values the text report had |
 | `out`, `gate`, `ovr` | Status LED commanded state, luminaria input gate, override |
 | `last_error` | Latest rejected command or fault on that unit |
+| `gps`, `gps_sats`, `lat`, `lon` | Master only: last GPS check (`fix`/`no_fix`/`absent`), satellites, latest position (`null` before the first fix). The same `lat`/`lon` as the hello |
 
 The display settings (frame, brightness, mode…) are no longer in the status:
 they're the same on every unit by construction. The backend already knows

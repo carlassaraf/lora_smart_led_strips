@@ -14,6 +14,7 @@
 #include "sx127x.h"
 #include "frame_partition.h"
 #include "cellular.h"
+#include "gps.h"
 #include "sdkconfig.h"
 #include "driver/uart.h"
 #include "esp_timer.h"
@@ -111,9 +112,29 @@ static bool check_modem(char *detail, size_t len) {
   }
 }
 
+/** @brief Informational: the NEO-6M is optional, so this never fails the unit. */
+static bool check_gps(char *detail, size_t len) {
+  if (!gps_started()) {
+    snprintf(detail, len, "not used (only masters read a GPS)");
+    return true;
+  }
+  /* NMEA arrives every second from power-up, fix or not. */
+  gps_status_t g;
+  for (int i = 0; i < 6; i++) {
+    gps_get_status(&g);
+    if (g.present) break;
+    vTaskDelay(pdMS_TO_TICKS(500));
+  }
+  if (!g.present) snprintf(detail, len, "absent (no NMEA on GPIO%d; location will be null)", CONFIG_GPS_RX_GPIO);
+  else if (g.fix) snprintf(detail, len, "fix %.6f,%.6f sats=%u", g.lat, g.lon, g.sats);
+  else snprintf(detail, len, "present, no fix yet sats=%u", g.sats);
+  return true;
+}
+
 void self_test_register(void) {
   identity_register_check("radio", check_radio);
   identity_register_check("dio0", check_dio0);
   identity_register_check("frames", check_frames);
   identity_register_check("modem", check_modem);
+  identity_register_check("gps", check_gps);
 }
