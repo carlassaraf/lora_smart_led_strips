@@ -201,12 +201,6 @@ bool cellular_modem_seen(void);
 /** @brief True once SNTP has synced at least once (the system clock is real UTC). */
 bool cellular_time_synced(void);
 
-/**
- * @brief Boot-time GPS fix, if one was acquired.
- * @return true and fills lat/lon (decimal degrees) on a fix; false otherwise.
- */
-bool cellular_get_location(double *lat, double *lon);
-
 /** @brief Modem IMEI ("" until read, shortly after the modem first answers). */
 const char *cellular_imei(void);
 

@@ -130,44 +130,6 @@ menu "Cellular Modem (A76XX)"
             or a boot-uptime marker (matching the serial log's own
             "(123456)" ms-since-boot format) if a sync hasn't completed yet.
 
-    config CELLULAR_GPS_BOOT_ENABLE
-        bool "Include a GPS location in the one-time boot SMS"
-        default y
-        help
-            On boot, before dialing the data connection, powers on the
-            modem's GNSS engine (AT+CGNSSPWR=1) and polls AT+CGPSINFO for a
-            fix, appending a Google Maps link to the one-time "Device booted
-            up" SMS if one lands within CELLULAR_GPS_FIX_TIMEOUT_MS. If it
-            doesn't, the SMS says either "GPS: unavailable" (AT+CGNSSPWR=1
-            itself failed -- a module/wiring problem) or "GPS: timed out"
-            (GNSS powered on fine, just never got a fix in time) -- kept
-            distinct so the failure mode is diagnosable from the SMS alone,
-            without serial log access. Disable on boards with no GNSS
-            antenna wired up -- the boot SMS reverts to plain "Device booted
-            up", sent as soon as possible instead of waiting on GPS.
-
-    config CELLULAR_GPS_FIX_TIMEOUT_MS
-        int "Max time to wait for a GPS fix before sending the boot SMS without one (ms)"
-        default 45000
-        depends on CELLULAR_GPS_BOOT_ENABLE
-        help
-            Bounds how long SV_CONNECT holds off dialing data at boot while
-            waiting for AT+CGPSINFO to report a fix. A cold-start fix with a
-            clear sky view typically lands well within this; indoors, or with
-            no antenna, it never will -- so this must be generous enough for
-            a real fix but still finite. Once it elapses, the boot SMS is
-            sent with "GPS: timed out" and normal connection setup proceeds.
-
-            Keep this comfortably under frame_mngr's own
-            DISCONNECTED_FALLBACK_MS (60s, frame_mngr.c) -- that's how long
-            the RGB strips show the "still connecting" indicator before
-            giving up and looping normally regardless of link state. A GPS
-            wait that runs past it means the strips sit on that indicator
-            for the full 60s on every boot even when the eventual connect
-            itself would have been quick; a lower value here leaves headroom
-            for the PPP dial and MQTT connect that still have to happen
-            after this timeout elapses.
-
     config CELLULAR_DISABLE_DATA_CONNECTION
         bool "Disable the PPP/MQTT data connection (SMS-only test mode)"
         default n
