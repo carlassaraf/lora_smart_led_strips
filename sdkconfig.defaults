@@ -31,3 +31,5 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # (§12.10), and the radio driver's polling fallback (no working DIO0, §12.7)
 # checks every tick.
 CONFIG_FREERTOS_HZ=1000
+
+CONFIG_LORA_TX_POWER_DBM=20
