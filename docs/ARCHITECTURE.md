@@ -1421,7 +1421,9 @@ the eFuse step unnecessary. GPIO16/17 are free on a WROOM-32D.
 - The RFM95 only wires the **PA_BOOST** output; RFO isn't connected. The
   driver must set `PaSelect = 1` in `RegPaConfig`, or it transmits at
   almost no power. This is a common first-bring-up trap. Up to +17 dBm is
-  normal; +20 dBm needs `RegPaDac = 0x87` and isn't needed here.
+  normal. 18..20 dBm uses `RegPaDac = 0x87` (+3 dB) with `RegOcp` raised
+  to 240 mA (peak current; check the supply) and is limited to 1 % duty
+  cycle by the datasheet. `CONFIG_LORA_TX_POWER_DBM` selects it (2..20).
 - **Band: 915 MHz.** Argentina follows the AU915-928 plan (915–928 MHz).
   Confirm ENACOM's limits on power and on airtime per packet. A common
   rule in this band is ≤ 400 ms per transmission, so packets are sized to

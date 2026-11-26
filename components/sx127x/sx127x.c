@@ -207,12 +207,17 @@ static esp_err_t apply_config_unlocked(const sx127x_config_t *c) {
     if (err == ESP_OK) err = apply_frequency_unlocked(c->freq_hz);
 
     /* PA_BOOST is the only output the RFM95 wires (PaSelect = 1).
-     * Pout = 17 - (15 - OutputPower) dBm  ->  OutputPower = dBm - 2. */
-    int8_t dbm = c->tx_power_dbm < 2 ? 2 : (c->tx_power_dbm > 17 ? 17 : c->tx_power_dbm);
-    s_pa_config = (uint8_t)(0x80 | 0x70 | (dbm - 2));
+     * Normal:  Pout = 17 - (15 - OutputPower) dBm -> OutputPower = dbm - 2   (2..17 dBm, RegPaDac 0x84)
+     * High:    RegPaDac 0x87 adds 3 dB             -> OutputPower = dbm - 5   (18..20 dBm; 20 = 0xF)
+     * +20 dBm draws ~120 mA average but ~240 mA peak, so OCP is raised to match,
+     * and the datasheet limits it to 1 % duty cycle. */
+    int8_t dbm = c->tx_power_dbm < 2 ? 2 : (c->tx_power_dbm > 20 ? 20 : c->tx_power_dbm);
+    bool high = dbm > 17;
+    s_pa_config = (uint8_t)(0x80 | 0x70 | (high ? dbm - 5 : dbm - 2));
     if (err == ESP_OK) err = write_reg_unlocked(REG_PA_CONFIG, s_pa_config);
-    if (err == ESP_OK) err = write_reg_unlocked(REG_PA_DAC, 0x84);          /* normal (not +20 dBm) */
-    if (err == ESP_OK) err = write_reg_unlocked(REG_OCP, 0x20 | 0x11);      /* OCP on, 140 mA */
+    if (err == ESP_OK) err = write_reg_unlocked(REG_PA_DAC, high ? 0x87 : 0x84);
+    if (err == ESP_OK) err = write_reg_unlocked(REG_OCP, high ? (0x20 | 0x1B)    /* OCP on, 240 mA */
+                                                             : (0x20 | 0x11));   /* OCP on, 140 mA */
     if (err == ESP_OK) err = write_reg_unlocked(REG_LNA, 0x23);             /* max gain, HF boost */
 
     uint8_t cr_code = (uint8_t)((c->cr < 5 ? 5 : (c->cr > 8 ? 8 : c->cr)) - 4);

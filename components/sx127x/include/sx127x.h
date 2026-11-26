@@ -39,7 +39,7 @@ typedef struct {
     uint8_t  sf;           /**< Spreading factor 7..12 */
     uint32_t bw_hz;        /**< 125000, 250000 or 500000 */
     uint8_t  cr;           /**< Coding rate denominator 5..8 (4/5 .. 4/8) */
-    int8_t   tx_power_dbm; /**< 2..17 on PA_BOOST (the only output the RFM95 wires) */
+    int8_t   tx_power_dbm; /**< 2..20 on PA_BOOST (the only output the RFM95 wires); >17 enables +20 dBm mode (PaDac 0x87, OCP 240 mA, 1 % duty) */
     uint8_t  sync_word;    /**< 0x12 = private network */
     uint16_t preamble;     /**< Preamble symbols, e.g. 8 */
 } sx127x_config_t;
