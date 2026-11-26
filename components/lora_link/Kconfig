@@ -24,8 +24,8 @@ menu "LoRa link (group protocol)"
         default 125000
 
     config LORA_TX_POWER_DBM
-        int "TX power (dBm, 2..17)"
-        range 2 17
+        int "TX power (dBm, 2..20; above 17 uses the +20 dBm PA mode)"
+        range 2 20
         default 14
 
     config LORA_BEACON_MS
