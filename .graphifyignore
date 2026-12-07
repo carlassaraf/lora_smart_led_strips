@@ -1,0 +1,13 @@
+# Inputs left out of the graphify knowledge graph (docs/graphify-out/)
+# Generated or vendor PDFs and images: the Markdown sources are in the graph
+*.pdf
+*.png
+*.webp
+# Build and dependency manifests
+CMakeLists.txt
+requirements.txt
+version.txt
+idf_component.yml
+# Third-party / legacy
+firmware/tools/flash_programmer.py
+docs/latex/UTNLSE.cls
