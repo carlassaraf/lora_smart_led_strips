@@ -1,0 +1,50 @@
+\begin{tikzpicture}[
+    font=\small,
+    every node/.append style={execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000\relax}},
+    caja/.style={draw=gray, rounded corners=3pt, align=center, minimum height=1.35cm, text width=4.7cm},
+    nuevo/.style={caja, draw=First, line width=1.1pt, fill=First!10},
+    sub/.style={draw=gray, rounded corners=2pt, font=\footnotesize, minimum width=3.6cm, minimum height=.45cm, inner sep=1pt},
+    flecha/.style={draw=gray, -{Latex[length=2mm]}},
+    doble/.style={draw=gray, {Latex[length=2mm]}-{Latex[length=2mm]}},
+    nota/.style={font=\footnotesize, text=darkgray}
+  ]
+  \newcommand{\detalle}[1]{\\{\footnotesize\color{darkgray}#1}}
+  \node[caja]  (red)  at (0,0)       {\textbf{Red de 220 V CA}\detalle{tensión a confirmar}};
+  \node[nuevo] (rele) at (6.4,0)     {\textbf{Relé de estado sólido}\detalle{TRIAC y circuitos analógicos}};
+  \node[caja]  (lum)  at (12.8,0)    {\textbf{Luminaria de calle}\detalle{encendido y apagado}};
+  \node[draw=gray, rounded corners=3pt, minimum width=4.9cm, minimum height=2.3cm] (com) at (0,-2.3) {};
+  \node[font=\small\bfseries] at (0,-1.45) {Comunicaciones};
+  \node[sub] (lora) at (0,-2.0) {LoRa: RFM95};
+  \node[sub, dashed] (lte) at (0,-2.55) {LTE y SMS: A7670SA};
+  \node[sub, dashed] (gps) at (0,-3.1) {GPS: NEO-6M};
+  \node[caja]  (esp)  at (6.4,-2.6)  {\textbf{Control}\detalle{ESP32-WROOM-32D}};
+  \node[caja]  (aht)  at (12.8,-2.6) {\textbf{Sensor AHT10}\detalle{temperatura y humedad}};
+  \node[caja]  (rgb)  at (0,-5.2)    {\textbf{Tres tiras RGB}\detalle{LED direccionables}};
+  \node[nuevo] (man)  at (6.4,-5.2)  {\textbf{Mando del cooler}\detalle{velocidad variable}};
+  \node[caja]  (gab)  at (12.8,-5.2) {\textbf{Cooler y gabinete}\detalle{planta térmica}};
+  \node[caja]  (fue)  at (0,-7.8)    {\textbf{AC/DC de 12 V, 21 A}\detalle{comercial, aislada}};
+  \node[nuevo] (med)  at (6.4,-7.8)  {\textbf{Medición de 12 V}\detalle{corriente, hacia el ESP32}};
+
+  \draw[flecha] (red) -- (rele);
+  \draw[flecha] (rele) -- (lum);
+  \draw[flecha] ([xshift=-6mm]esp.north) -- node[nota, left]  {habilita}  ([xshift=-6mm]rele.south);
+  \draw[flecha] ([xshift=6mm]rele.south) -- node[nota, right] {corriente} ([xshift=6mm]esp.north);
+  \draw[doble]  (lora.east) -- node[nota, above, inner sep=1pt, pos=.64] {SPI}  (lora.east -| esp.west);
+  \draw[doble]  (lte.east)  -- node[nota, above, inner sep=1pt, pos=.64] {UART} (lte.east -| esp.west);
+  \draw[doble]  (gps.east)  -- node[nota, above, inner sep=1pt, pos=.64] {UART} (gps.east -| esp.west);
+  \draw[flecha] (aht) -- node[nota, above] {I\textsuperscript{2}C} (esp);
+  \draw[flecha] ([xshift=-12mm]esp.south) -- ++(0,-.62) -| node[nota, above, pos=.25] {datos} (rgb.north);
+  \draw[flecha] (esp) -- node[nota, right] {PWM} (man);
+  \draw[flecha] (man) -- (gab);
+  \draw[flecha] (gab) -- node[nota, right] {aire} (aht);
+  \draw[flecha] (fue) -- (med);
+  \draw[flecha] (med) -- node[nota, right] {12 V} (man);
+  \draw[flecha] ([xshift=-12mm]med.north) -- ++(0,.62) -| node[nota, above, pos=.25] {12 V} (rgb.south);
+
+  \draw[draw=First, line width=1.1pt, fill=First!10, rounded corners=1pt] (-2.5,-9.15) rectangle ++(.32,.32);
+  \node[nota, anchor=west] at (-2.1,-8.99) {Desarrollo nuevo};
+  \draw[draw=gray, rounded corners=1pt] (1.2,-9.15) rectangle ++(.32,.32);
+  \node[nota, anchor=west] at (1.6,-8.99) {Plataforma existente o componente comercial};
+  \draw[draw=gray, dashed, rounded corners=1pt] (8.6,-9.15) rectangle ++(.32,.32);
+  \node[nota, anchor=west] at (9,-8.99) {Solo en el master};
+\end{tikzpicture}
