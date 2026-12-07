@@ -5,7 +5,7 @@ via an A76XX-family cellular modem, controlled over MQTT with an SMS backup
 channel. For how the system is designed (tasks, state machines, command
 grammar, known sharp edges), see [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 For the client-facing command/test guide (Spanish), see
-[`docs/GUIA_PRUEBAS_CLIENTE.md`](../docs/GUIA_PRUEBAS_CLIENTE.md).
+[`docs/release-testing/GUIA_PRUEBAS_CLIENTE.md`](../docs/release-testing/GUIA_PRUEBAS_CLIENTE.md).
 
 ## Toolchain
 

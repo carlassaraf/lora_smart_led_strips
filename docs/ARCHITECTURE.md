@@ -9,10 +9,10 @@ headers/`.c` files, which go into more line-level detail than reproduced here.
 §1–§11 describe the firmware as built; §12 is the plan for LoRa
 master/slave installations, which is not implemented yet.
 
-This project has exactly two maintained documents: this one, and
-[`GUIA_PRUEBAS_CLIENTE.md`](GUIA_PRUEBAS_CLIENTE.md) (a Spanish client-facing
-test guide). Everything else under `docs/` is vendor reference material
-(datasheets), not authored documentation.
+For the rest of the documentation (MQTT guides, release and test guides,
+datasheets, the thesis documents) see the index in [`README.md`](README.md).
+Source paths in this document (`components/`, `main/`, `tools/`,
+`partitions.csv`, ...) are relative to [`firmware/`](../firmware/).
 
 ## 1. Components
 
@@ -1758,7 +1758,7 @@ active slot's CRC and falls back to the other slot if it's corrupt.
 
 The flashing station writes `frames_0` (and the per-unit `identity` image)
 in the same `esptool` call as everything else. The offsets in
-[`tools/README.md`](../tools/README.md) change accordingly.
+[`firmware/tools/README.md`](../firmware/tools/README.md) change accordingly.
 
 ### 12.12 OTA: firmware and frames
 
@@ -2018,7 +2018,7 @@ each feature in its own commit:
 | MQTT plumbing (§12.4.3) | `components/cellular` | 512-byte payloads, multiple subscriptions, retained delivery, Last Will, persistent session, IMEI getter, SMS hook, smooth SNTP. |
 | Master location (§3.6.2) | `components/gps`, `main/main.c` | NEO-6M NMEA on UART2 (RX GPIO34, TX GPIO16, 9600 baud). Checked at boot and every 5 min; `hello` + status JSON. Optional. |
 | Installation app (§12.8, §12.9) | `main/` | Order rules, scene relay + retained scene, JSON status, hello/online, SMS routing, `NET0/1` on the master's maintenance topic. **Interim:** an order gap is logged and applied anyway (no neighbour to catch up from in a one-group installation). Orders whose `at` isn't usable (master's clock not synced yet) apply at local now + lead. |
-| Flashing station and tests | `tools/` | `make_release.py`, `flash_unit.py`, `test_boot_cycles.py`, `test_installation.py` (stand-in for the installation manager). Operator guide: `docs/GUIA_GRABACION_Y_PRUEBAS.md`. |
+| Flashing station and tests | `tools/` | `make_release.py`, `flash_unit.py`, `test_boot_cycles.py`, `test_installation.py` (stand-in for the installation manager). Operator guide: `docs/release-testing/GUIA_GRABACION_Y_PRUEBAS.md`. |
 | Backend changes | `docs/BACKEND_CHANGES.md` | What `mqtt-app` needs: installation manager with numbering, topic routing, JSON status. |
 
 **Not implemented yet:** the backbone between masters (§12.5: clock tree

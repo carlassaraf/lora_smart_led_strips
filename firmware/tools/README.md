@@ -1,7 +1,7 @@
 # Tools: frames, releases, flashing station, tests
 
 Developer-facing. The person running the flashing station follows
-[`docs/GUIA_GRABACION_Y_PRUEBAS.md`](../../docs/GUIA_GRABACION_Y_PRUEBAS.md)
+[`docs/release-testing/GUIA_GRABACION_Y_PRUEBAS.md`](../../docs/release-testing/GUIA_GRABACION_Y_PRUEBAS.md)
 (Spanish, step by step) instead of this file.
 
 ## 1. Frames image
