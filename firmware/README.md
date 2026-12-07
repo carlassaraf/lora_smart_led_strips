@@ -1,11 +1,11 @@
-# lora_rgb_controller
+# Firmware — LoRa Smart LED Strips
 
 ESP-IDF firmware for an ESP32 driving 3 addressable RGB LED strips, connected
 via an A76XX-family cellular modem, controlled over MQTT with an SMS backup
 channel. For how the system is designed (tasks, state machines, command
-grammar, known sharp edges), see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+grammar, known sharp edges), see [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md).
 For the client-facing command/test guide (Spanish), see
-[`docs/GUIA_PRUEBAS_CLIENTE.md`](docs/GUIA_PRUEBAS_CLIENTE.md).
+[`docs/GUIA_PRUEBAS_CLIENTE.md`](../docs/GUIA_PRUEBAS_CLIENTE.md).
 
 ## Toolchain
 
@@ -86,7 +86,7 @@ is off), so nothing to preload there either.
 
 The LED frame images are **not** part of the app image — they're written
 directly to the dedicated `frames` partition (see
-[`docs/ARCHITECTURE.md` §6](docs/ARCHITECTURE.md)):
+[`docs/ARCHITECTURE.md` §6](../docs/ARCHITECTURE.md)):
 
 ```bash
 cd tools

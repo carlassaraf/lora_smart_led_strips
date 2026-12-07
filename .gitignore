@@ -1,6 +1,4 @@
-.vscode
-build
-tools/*.bin
-managed_components
-release
-__pycache__
+# OS / editor
+.DS_Store
+.vscode/
+__pycache__/
