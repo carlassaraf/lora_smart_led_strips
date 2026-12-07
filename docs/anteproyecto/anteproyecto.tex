@@ -1,0 +1,48 @@
+\documentclass[DOC]{UTNLSE}
+
+\geometry{a4paper}
+\setlength{\headwidth}{\textwidth} % la clase lo calcula para hoja carta
+\usepackage{float}
+\usepackage{csquotes}
+\usepackage[backend=biber,style=iso-numeric]{biblatex}
+\addbibresource{referencias.bib}
+\usepackage{tikz}
+\usetikzlibrary{babel,arrows.meta}
+
+\addto\captionsspanish{\renewcommand{\tablename}{Tabla}}
+\sisetup{output-decimal-marker={,}, mode=text}
+\urlstyle{same}
+
+% El título completo no entra en el encabezado junto al nombre de la sección.
+\fancyhead[L]{\footnotesize Proyecto Final}
+
+% Interlineado simple en las tablas con [H], como en las flotantes.
+\AtBeginEnvironment{table}{\setstretch{1}}
+
+% Mismo estilo de la clase para las tablas que ocupan más de una página.
+\SetTblrInner[longtblr]{
+  row{odd}  = {bg=white},
+  row{even} = {bg=UTNGray},
+  row{1}    = {bg=First, fg=white, font=\bfseries},
+  rowhead   = 1
+}
+\SetTblrStyle{caption-tag}{font=\small\bfseries, fg=UTNBlue}
+\SetTblrStyle{caption-sep}{font=\small\bfseries, fg=UTNBlue}
+\SetTblrStyle{caption-text}{font=\small\bfseries, fg=UTNBlue}
+\DefTblrTemplate{conthead-text}{default}{(continuación)}
+\DefTblrTemplate{contfoot-text}{default}{Continúa en la página siguiente}
+
+\title{Anteproyecto}
+\subtitle{Medición, telemetría y validación de un sistema para alumbrado público con iluminación RGB sincronizada}
+\addauthor{Fabrizio}{Carlassara}
+\course{Proyecto Final}
+\coverimage{logo-universidad3.png}
+
+\hypersetup{
+  pdftitle={Anteproyecto: Medición, telemetría y validación de un sistema para alumbrado público con iluminación RGB sincronizada},
+  pdfauthor={Fabrizio Carlassara}
+}
+
+\begin{document}
+\input{contenido}
+\end{document}

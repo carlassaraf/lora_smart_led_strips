@@ -1,0 +1,7 @@
+# Compilar desde este directorio con:  latexmk
+# Todos los auxiliares y el PDF quedan en build/.
+# La clase UTNLSE y los logos se toman de docs/latex/ (búsqueda recursiva).
+ensure_path('TEXINPUTS', '../latex//');
+$pdf_mode = 1;
+$out_dir = 'build';
+@default_files = ('anteproyecto.tex');

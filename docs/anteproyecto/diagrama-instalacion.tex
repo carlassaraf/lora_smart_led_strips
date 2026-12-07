@@ -1,0 +1,23 @@
+\begin{tikzpicture}[
+    font=\small,
+    every node/.append style={execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000\relax}},
+    caja/.style={draw=gray, rounded corners=3pt, align=center, minimum height=1.35cm, text width=3.9cm},
+    ancha/.style={caja, text width=6.1cm},
+    flecha/.style={draw=gray, -{Latex[length=2mm]}},
+    doble/.style={draw=gray, {Latex[length=2mm]}-{Latex[length=2mm]}},
+    nota/.style={font=\footnotesize, text=darkgray}
+  ]
+  \newcommand{\detalle}[1]{\\{\footnotesize\color{darkgray}#1}}
+  \node[ancha] (pi)  at (1.1,0)  {\textbf{Interfaz web en Raspberry Pi}\detalle{oficina del operador}};
+  \node[ancha] (ges) at (9.5,0)  {\textbf{Gestor de órdenes y broker MQTT}\detalle{numeración y hora de ejecución}};
+  \node[caja]  (mas) at (5.3,-2.7) {\textbf{Master del grupo}\detalle{ESP32, RFM95, A7670SA y NEO-6M}};
+  \node[caja]  (e1)  at (0,-5.4)   {\textbf{Esclavo 1}\detalle{ESP32 y RFM95}};
+  \node[caja]  (e2)  at (5.3,-5.4) {\textbf{Esclavo 2}\detalle{ESP32 y RFM95}};
+  \node[caja]  (en)  at (10.6,-5.4){\textbf{Esclavo N (hasta 24)}\detalle{ESP32 y RFM95}};
+  \draw[doble] (pi) -- node[nota, above] {Internet} (ges);
+  \draw[doble] (ges.south) -- ++(0,-.65) -| node[nota, above, pos=.25] {LTE/MQTT} (mas.north);
+  \draw[flecha] (5.3,-4.05) -- (mas.south);
+  \draw[flecha] (5.3,-4.05) -- (e2.north);
+  \draw[flecha] (5.3,-4.05) -| node[nota, above, pos=.25] {LoRa} (e1.north);
+  \draw[flecha] (5.3,-4.05) -| (en.north);
+\end{tikzpicture}

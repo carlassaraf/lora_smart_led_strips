@@ -1,0 +1,5 @@
+# Track only the graph and its report; everything else is regenerable.
+*
+!.gitignore
+!graph.json
+!GRAPH_REPORT.md

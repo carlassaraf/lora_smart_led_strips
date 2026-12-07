@@ -1,13 +1,15 @@
-# MQTT guide (firmware 2.x)
+# MQTT guide — LoRa Smart LED Strips
 
 How to drive and monitor an installation over MQTT: every topic the firmware
-uses, every command it accepts, and how to read what it publishes. It
-replaces the 1.x topics (`columna/led`, `columna/log`) described in older
-parts of `ARCHITECTURE.md`. Those topics are no longer used.
+uses, every command it accepts, and how to read what it publishes. Current
+as of firmware **2.3.0**. The 1.x topics (`columna/led`, `columna/log`) are
+no longer used.
 
-Everything here comes from the 2.x firmware source (`main/main.c`,
-`components/frame_mngr`, `components/cellular`, `components/lora_link`). If
-the firmware changes, check those files.
+Everything here comes from the firmware source (`firmware/main/main.c`,
+`firmware/components/frame_mngr`, `firmware/components/cellular`,
+`firmware/components/lora_link`). If the firmware changes, check those files.
+The [LoRa Smart LED Strips App](../app/) is the backend that implements this
+contract (§3.4).
 
 ## 1. Basics
 
@@ -83,7 +85,8 @@ don't use a timestamp as the version.
 `at` is honoured only if the master's clock is SNTP-synced and `at` is
 within ±60 s of it. Otherwise the master applies the order at its own
 now + 1.5 s (`APP_LOCAL_ORDER_LEAD_MS`) and logs
-`Order v30: 'at' not usable (clock differs >60 s), applying at local now+1500ms`.
+`Order v30: 'at' not usable (clock differs >60 s), applying at local now+1500ms`
+(or `clock not synced yet`, before the first SNTP sync).
 For quick manual tests `"at": 0` is fine. You only lose the exact
 synchronization across groups.
 
@@ -97,8 +100,7 @@ rejected (this keeps numbering gap-free). A rejected command is skipped
 identically on every unit, logged on `<p>/<inst>/log`, and stored in that
 unit's `last_error`. The other commands in the same order still apply.
 
-The backend rules for numbering (one numbering source per installation,
-persisted counter) are in `BACKEND_CHANGES.md` §3.
+The rules a backend must follow when numbering orders are in §3.4.
 
 ### 3.2 Display commands
 
@@ -180,6 +182,26 @@ Commands in one order are applied left to right. Set colors and speed
 before turning the mode on, as in the examples, so they apply from its first
 step.
 
+### 3.4 Numbering rules for a backend
+
+1. **One numbering source per installation.** Only one process publishes to
+   `<p>/<inst>/cmd`. Two independent sources would hand out the same `v`
+   twice. In this project that is the app's installation manager
+   (`app/app/manager.py`); don't run `firmware/tools/test_installation.py`
+   against the same installation at the same time.
+2. **Persist the counter.** On startup, and whenever it sees a higher one,
+   continue from `max(stored, v in the retained scene, highest v in any
+   unit status)`. Masters that numbered SMS orders locally (§6) may have
+   moved ahead.
+3. **Never retain** an order. Masters ignore retained commands, but the
+   broker would replay it to every client that connects.
+4. **Validate before numbering**, with the ranges in §3.2. An invalid
+   command is skipped identically by every unit and the version still
+   advances, but it's better not to send it.
+5. **SMS orders arriving on `cmd/in`** (§6) take the same path: validate,
+   number, publish on `cmd`.
+6. Keep the backend's clock NTP-synced: `at` is UTC.
+
 ## 4. Maintenance commands: `<p>/<inst>/<group>/<unit>/cmd`
 
 These are plain-text payloads (not JSON) for one unit. They are not numbered
@@ -231,7 +253,7 @@ and `online` for every unit that has reported.
 
 - `v`: the installation's current version. **Your next order uses `v + 1`.**
 - `at`: UTC ms when this scene took effect.
-- `scene`: the 113-byte packed `lora_scene_t` (`components/lora_link/include/lora_link.h`)
+- `scene`: the 113-byte packed `lora_scene_t` (`firmware/components/lora_link/include/lora_link.h`)
   as hex, little-endian. Masters use it to catch up after an outage. The
   backend only needs `v`.
 
@@ -281,7 +303,7 @@ frame showing now is different.
 
 ```json
 {"inst":1,"group":1,"unit":0,"role":"master","online":true,
- "hwid":"20500D19A324","fw":"2.0.1","v":29,
+ "hwid":"20500D19A324","fw":"2.3.0","v":29,
  "frames":{"version":1,"crc":"e1ed0b07","pending":0},
  "power_mv":1684,"power_ma":1260,"temp_c":0.0,"aht_temp_c":24.0,"aht_hum":65.9,
  "out":1,"gate":1,"ovr":0,"synced":1,
@@ -322,7 +344,7 @@ disappeared. Check `uptime_s` and the `online` flag.
 ### 5.3 `<p>/<inst>/<group>/0/hello`
 
 ```json
-{"inst":1,"group":1,"hwid":"20500D19A324","imei":"866557085137216","fw":"2.0.1",
+{"inst":1,"group":1,"hwid":"20500D19A324","imei":"866557085137216","fw":"2.3.0",
  "leds":100,"frames_version":1,"frames_crc":"e1ed0b07","lat":null,"lon":null,
  "lora_freq_hz":915200000}
 ```
@@ -351,7 +373,7 @@ Lines worth recognizing:
 | `SNTP time synced` | Clock is now UTC: `at` will be honoured |
 | `Order vN accepted (n cmds), effective at T` | Order taken |
 | `Order gap: got vN while at vM; applying anyway` | Versions were skipped |
-| `Order vN: 'at' not usable (…)` | Applied on local timing instead |
+| `Order vN: 'at' not usable (…)` | Applied on local timing instead (clock not synced, or more than 60 s off) |
 | `Rejected order: not valid JSON` / `needs numeric v >= 1, …` | Malformed order: not applied, version not advanced |
 | `Rejected 'XXX' with payload '…': unknown command or invalid payload` | One command skipped |
 | `Rejected 'OUTx' in order N (must be 0 or 1)` | Bad `OUT`/`OVR` payload |
@@ -381,7 +403,7 @@ When the master has MQTT, an SMS order is forwarded to the backend on
 
 Without MQTT, the master numbers it itself (its version + 1), applies it
 after 1.5 s and passes it to its slaves. The backend must then continue from
-the higher `v` it sees in the next status or scene (`BACKEND_CHANGES.md` §3).
+the higher `v` it sees in the next status or scene (§3.4).
 
 ## 7. Quick test checklist
 

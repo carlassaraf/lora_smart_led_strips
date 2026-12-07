@@ -1,0 +1,116 @@
+\begin{tikzpicture}[
+    font=\small,
+    every node/.append style={execute at begin node={\hyphenpenalty=10000\exhyphenpenalty=10000\relax}},
+    modulo/.style={draw=gray, rounded corners=3pt},
+    nuevo/.style={draw=First, line width=1.1pt, fill=First!10, rounded corners=3pt},
+    titulo/.style={align=center, text width=3.6cm},
+    pin/.style={font=\footnotesize\ttfamily},
+    sale/.style={draw=gray, -{Latex[length=1.8mm]}},
+    entra/.style={draw=gray, {Latex[length=1.8mm]}-},
+    doble/.style={draw=gray, {Latex[length=1.8mm]}-{Latex[length=1.8mm]}},
+    nota/.style={font=\footnotesize, text=darkgray},
+    riel/.style={font=\footnotesize\bfseries, text=#1, draw=#1, fill=#1!12, rounded corners=2pt,
+                 inner sep=1.5pt, minimum width=1.05cm},
+    caja/.style={draw=gray, rounded corners=3pt, align=center, minimum height=1.05cm, text width=3.3cm},
+    flecha/.style={draw=gray, -{Latex[length=1.8mm]}}
+  ]
+  \colorlet{v12}{red!70!black}
+  \colorlet{v5}{orange!85!black}
+  \colorlet{v3}{blue!70!black}
+  \newcommand{\detalle}[1]{\\{\footnotesize\color{darkgray}#1}}
+  % Módulos: estilo, y superior, y inferior, texto. Pines: y, pin, GPIO, sentido visto desde el ESP32.
+  \newcommand{\modizq}[4]{\draw[#1] (0,#2) rectangle (5,#3);
+    \node[titulo] at (1.95,{(#2+#3)/2}) {#4};}
+  \newcommand{\modder}[4]{\draw[#1] (14,#2) rectangle (19.4,#3);
+    \node[titulo] at (17.5,{(#2+#3)/2}) {#4};}
+  \newcommand{\pinizq}[4]{\node[pin, anchor=east] at (5,#1) {#2};
+    \node[pin, anchor=west] at (7.7,#1) {GPIO#3}; \draw[#4] (7.7,#1) -- (5,#1);}
+  \newcommand{\pinder}[4]{\node[pin, anchor=west] at (14,#1) {#2};
+    \node[pin, anchor=east] at (11.3,#1) {GPIO#3}; \draw[#4] (11.3,#1) -- (14,#1);}
+  % Alimentación de un módulo: y, color, texto del riel.
+  \newcommand{\vccizq}[3]{\node[pin, anchor=east] at (5,#1) {VCC};
+    \draw[#2, line width=.8pt] (5,#1) -- (5.35,#1);
+    \node[riel=#2, anchor=west] at (5.35,#1) {#3};}
+  \newcommand{\vccder}[3]{\node[pin, anchor=west] at (14,#1) {VCC};
+    \draw[#2, line width=.8pt] (14,#1) -- (13.65,#1);
+    \node[riel=#2, anchor=east] at (13.65,#1) {#3};}
+
+  \draw[modulo] (7.7,.85) rectangle (11.3,-11.1);
+  \node[font=\footnotesize] at (9.5,.5) {\textbf{ESP32-WROOM-32D}};
+  \node[font=\footnotesize, text=darkgray] at (9.5,.12) {dev kit};
+
+  \modizq{modulo}{-.4}{-4.35}{\textbf{Radio LoRa RFM95}\detalle{SX1276, 915 MHz}\detalle{SPI}}
+  \pinizq{-.7}{MISO}{12}{entra}
+  \pinizq{-1.25}{MOSI}{13}{sale}
+  \pinizq{-1.8}{SCK}{14}{sale}
+  \pinizq{-2.35}{NSS}{15}{sale}
+  \pinizq{-2.9}{RESET}{2}{sale}
+  \pinizq{-3.45}{DIO0}{32}{entra}
+  \vccizq{-4}{v3}{+3V3}
+
+  \modizq{modulo, dashed}{-4.75}{-6.55}{\textbf{Módem A7670SA}\detalle{UART}}
+  \pinizq{-5.1}{RXD}{19}{sale}
+  \pinizq{-5.65}{TXD}{18}{entra}
+  \vccizq{-6.2}{v5}{+5V}
+
+  \modizq{modulo, dashed}{-6.95}{-8.75}{\textbf{GPS NEO-6M}\detalle{UART}}
+  \pinizq{-7.3}{TXD}{34}{entra}
+  \pinizq{-7.85}{RXD}{16}{sale}
+  \vccizq{-8.4}{v5}{+5V}
+
+  \modizq{modulo}{-9.15}{-10.05}{\textbf{Habilitación}\detalle{entrada activa en bajo}}
+  \pinizq{-9.6}{IN}{4}{entra}
+
+  % Alimentación del dev kit
+  \node[pin, anchor=west] at (7.7,-10.65) {5V};
+  \draw[v5, line width=.8pt] (7.7,-10.65) -- (7.35,-10.65);
+  \node[riel=v5, anchor=east] at (7.35,-10.65) {+5V};
+
+  \modder{modulo}{-.4}{-2.75}{\textbf{Tres tiras RGB}\detalle{un dato por tira}}
+  \pinder{-.77}{DIN 1}{25}{sale}
+  \pinder{-1.32}{DIN 2}{26}{sale}
+  \pinder{-1.87}{DIN 3}{27}{sale}
+  \vccder{-2.42}{v12}{+12V}
+
+  \modder{modulo}{-3.15}{-4.95}{\textbf{Sensor AHT10}\detalle{I\textsuperscript{2}C}}
+  \pinder{-3.5}{SDA}{21}{doble}
+  \pinder{-4.05}{SCL}{22}{sale}
+  \vccder{-4.6}{v5}{+5V}
+
+  \modder{nuevo}{-5.35}{-7.15}{\textbf{Relé de estado sólido}}
+  \pinder{-5.7}{EN}{33}{sale}
+  \pinder{-6.25}{I\_LUM}{35}{entra}
+  \vccder{-6.8}{v3}{+3V3}
+
+  \modder{nuevo}{-7.55}{-9.35}{\textbf{Mando del cooler}\detalle{PWM y tacómetro}}
+  \pinder{-7.9}{PWM}{17}{sale}
+  \pinder{-8.45}{TACH}{23}{entra}
+  \vccder{-9}{v12}{+12V}
+
+  \modder{nuevo}{-9.75}{-11.1}{\textbf{Medición de 12 V}\detalle{corriente}}
+  \pinder{-10.1}{I\_12V}{36}{entra}
+  \vccder{-10.65}{v3}{+3V3}
+
+  % Cadena de alimentación
+  \node[nota, anchor=west] at (0,-11.85) {\textbf{Alimentación}};
+  \node[caja, text width=1.8cm] (red) at (1,-12.9) {\textbf{Red}\detalle{220 V CA}};
+  \node[caja] (acdc) at (4.15,-12.9) {\textbf{Fuente AC/DC}\detalle{comercial, 12 V, 21 A}};
+  \node[riel=v12] (r12) at (6.85,-12.9) {+12V};
+  \node[caja] (buck) at (9.5,-12.9) {\textbf{Reductor comercial}\detalle{12 V a 5 V, 3 A}};
+  \node[riel=v5] (r5) at (12.15,-12.9) {+5V};
+  \node[caja] (ldo) at (14.8,-12.9) {\textbf{Regulador del dev kit}\detalle{5 V a 3V3}};
+  \node[riel=v3] (r3) at (17.45,-12.9) {+3V3};
+  \draw[flecha] (red) -- (acdc);
+  \draw[flecha] (acdc) -- (r12);
+  \draw[flecha] (r12) -- (buck);
+  \draw[flecha] (buck) -- (r5);
+  \draw[flecha] (r5) -- (ldo);
+  \draw[flecha] (ldo) -- (r3);
+
+  \draw[draw=First, line width=1.1pt, fill=First!10, rounded corners=1pt] (0,-14.65) rectangle ++(.32,.32);
+  \node[nota, anchor=west] at (.4,-14.49) {Desarrollo nuevo};
+  \draw[draw=gray, rounded corners=1pt] (4.1,-14.65) rectangle ++(.32,.32);
+  \node[nota, anchor=west] at (4.5,-14.49) {Plataforma existente o componente comercial};
+  \draw[draw=gray, dashed, rounded corners=1pt] (12.6,-14.65) rectangle ++(.32,.32);
+  \node[nota, anchor=west] at (13,-14.49) {Solo en el master};
+\end{tikzpicture}

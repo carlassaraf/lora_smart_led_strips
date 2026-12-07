@@ -1,0 +1,383 @@
+\section{Título tentativo}
+
+\textbf{Medición, telemetría y validación de un sistema para alumbrado público con iluminación RGB sincronizada}
+
+\section{Integrante}
+
+Fabrizio Carlassara. Proyecto individual. Legajo: 107066.
+
+\section{Breve descripción}
+
+El objetivo es \textbf{medir, supervisar a distancia y validar el funcionamiento de un sistema de alumbrado con iluminación RGB sincronizada}. Para eso se desarrollarán un \textbf{relé de estado sólido con diagnóstico}, los circuitos analógicos de medición y un \textbf{control de temperatura con cooler}. Las mediciones y las fallas se informarán por telemetría, y la sincronización entre equipos se validará con ensayos.
+
+El proyecto parte de una plataforma existente. En cada equipo, un ESP32 controla tres tiras de LED direccionables con animaciones programables para eventos y fechas especiales. El equipo funciona a la par de las luminarias de la calle o plaza y controla también su encendido y apagado.
+
+El \textbf{alcance} es un grupo formado por un master y hasta 24 esclavos, con equipos separados por unos \qty{20}{\m}. Todos los equipos tienen un ESP32, una radio LoRa RFM95 y un sensor AHT10. \textbf{El master es el equipo que conecta al grupo con Internet}: suma un módem LTE SIMCom A7670SA y un GPS u-blox NEO-6M, recibe las órdenes y las envía por LoRa a los esclavos. Cada orden incluye la hora en que debe ejecutarse, y cada ESP32 calcula la animación con un reloj común. No se transmiten los píxeles por radio.
+
+La interfaz web funciona en una Raspberry Pi ubicada en la oficina del operador, protegida de la intemperie, la humedad y las variaciones de temperatura. El gabinete de cada equipo aloja el ESP32, las comunicaciones y la electrónica que maneja las tiras y la luminaria.
+
+\subsection{Visualización del efecto}
+
+Todos los equipos del grupo muestran la misma imagen en el mismo instante. La Figura~\ref{fig:sincronizacion} muestra un ejemplo con la animación de relleno: a medida que pasa el tiempo, la parte encendida crece a la par en el master y en los esclavos. El instante $t_0$ es la hora de ejecución incluida en la orden.
+
+\begin{figure}[H]
+    \centering
+    \resizebox{.88\linewidth}{!}{\input{esquema-sincronizacion}}
+    \caption{Animación de relleno en un grupo, en tres instantes (esquema ilustrativo, sin escala)}
+    \label{fig:sincronizacion}
+\end{figure}
+
+La Figura~\ref{fig:animaciones} muestra cómo cambia un equipo con cada tipo de animación. Se pueden programar los colores, la velocidad y el brillo.
+
+\begin{figure}[H]
+    \centering
+    \resizebox{\linewidth}{!}{\input{esquema-animaciones}}
+    \caption{Animaciones en un equipo, en cuatro instantes sucesivos (esquema ilustrativo)}
+    \label{fig:animaciones}
+\end{figure}
+
+\clearpage
+\section{Diagrama en bloques}
+
+\subsection{Instalación}
+
+\begin{figure}[H]
+    \centering
+    \resizebox{.8\linewidth}{!}{\input{diagrama-instalacion}}
+    \caption{Arquitectura del proyecto: un master y hasta 24 esclavos}
+    \label{fig:instalacion}
+\end{figure}
+
+El master recibe las órdenes por MQTT y las distribuye por LoRa a sus esclavos. También comparte el reloj para que todos los equipos del grupo muestren la animación de forma sincronizada. Se elige solo contar con LTE en el master como nodo principal.
+
+\subsection{Equipo}
+
+\begin{figure}[H]
+    \centering
+    \resizebox{.85\linewidth}{!}{\input{diagrama-equipo}}
+    \caption{Diagrama en bloques de un dispositivo}
+    \label{fig:equipo}
+\end{figure}
+
+El ESP32 genera las animaciones y envía los datos a las tres tiras. También maneja las comunicaciones, el relé y el cooler. Todos los equipos usan LoRa; solo el master usa LTE, SMS y GPS, y sus bloques se marcan con borde punteado. En cada equipo, un AHT10 mide la temperatura y la humedad del gabinete. La Figura~\ref{fig:pines} detalla las conexiones y la Tabla~\ref{tab:pinout} el uso de cada pin del ESP32.
+
+\subsection{Control}
+
+El control de cada equipo es un dev kit con el módulo ESP32-WROOM-32D. Su firmware, desarrollado sobre ESP-IDF, calcula las animaciones, maneja las comunicaciones y recibe las órdenes. También habilita el relé de la luminaria, lee las mediciones de corriente, temperatura y humedad, y ajusta la velocidad del cooler. Una entrada de habilitación externa, activa en bajo, permite apagar las tiras y la luminaria sin importar las órdenes recibidas.
+
+\subsection{Comunicaciones}
+
+Todos los equipos tienen una radio LoRa RFM95 (SX1276, \qty{915}{\MHz}), conectada al ESP32 por SPI. Por LoRa, el master envía a sus esclavos las órdenes y la referencia de reloj, y recibe el estado de cada uno.
+
+El master suma dos módulos conectados por UART. El módem A7670SA lo conecta por LTE con el broker MQTT, de donde recibe las órdenes y adonde envía la telemetría del grupo. También obtiene por la red la hora de referencia que el master comparte con sus esclavos. Además, el módem permite recibir órdenes y consultar el estado por SMS cuando no hay conexión de datos. El GPS NEO-6M informa la ubicación del master, que se muestra en la interfaz.
+
+\subsection{Tiras RGB}
+
+Cada equipo maneja tres tiras de LED direccionables de \qty{12}{\V}, de 300 píxeles cada una, con una línea de datos por tira. Cada ESP32 calcula la animación a partir del reloj común del grupo y envía los datos a las tiras. Por radio no se transmiten los píxeles, sino solo la orden y su hora de ejecución.
+
+\subsection{Relé de estado sólido}
+
+El relé de estado sólido cumple la misma función que el relé comercial al que reemplaza: \textbf{enciende y apaga la luminaria de la calle} cuando lo indica el ESP32 con la señal \texttt{EN}. Funciona como un interruptor de dos estados. \textbf{No es un control de fase}: no regula la potencia ni atenúa la luminaria, que recibe la tensión de red completa mientras está encendida.
+
+La diferencia está en el instante de disparo del TRIAC. En un control de fase, el ángulo de disparo varía dentro de cada semiciclo para regular la potencia entregada. En este relé, mientras \texttt{EN} está activa, el TRIAC se dispara siempre al comienzo de cada semiciclo, cerca del cruce por cero de la tensión, y conduce el semiciclo completo. Cuando \texttt{EN} se desactiva, el TRIAC deja de conducir en el siguiente cruce por cero de la corriente.
+
+Se elige un relé de estado sólido en lugar de uno electromecánico por estas razones:
+
+\begin{itemize}
+    \item El driver de una luminaria LED tiene capacitores de entrada que, al conectarse, toman un pico de corriente varias veces mayor que la nominal. En un relé electromecánico ese pico produce arcos que desgastan o sueldan los contactos. El TRIAC no tiene contactos, y el cierre en el cruce por cero limita ese pico.
+    \item La luminaria se enciende y se apaga todos los días durante años. El relé de estado sólido no tiene desgaste mecánico.
+    \item El cierre en el cruce por cero reduce las interferencias que el equipo genera en la red y en la propia electrónica.
+    \item El diseño propio permite integrar la medición de corriente de la luminaria para diagnosticarla, algo que el relé comercial no informa.
+\end{itemize}
+
+El relé se compone de:
+
+\begin{itemize}
+    \item \textbf{Detección de cruce por cero}: un comparador detecta el paso por cero de la tensión de red y habilita el disparo solo en ese instante.
+    \item \textbf{Disparo aislado}: un optoacoplador con salida a TRIAC separa la lógica de \qty{3,3}{\V} del lado de \qty{220}{\V}.
+    \item \textbf{Etapa de potencia}: TRIAC con disipador, red RC de amortiguación, varistor contra sobretensiones de la red y fusible.
+    \item \textbf{Medición de corriente}: un transformador de corriente y su acondicionamiento entregan la señal \texttt{I\_LUM} al ADC del ESP32.
+\end{itemize}
+
+Comparando el estado de \texttt{EN} con la corriente medida, el ESP32 diagnostica la luminaria (Tabla~\ref{tab:diagnostico}) e informa las fallas por telemetría.
+
+\begin{table}[H]
+    \centering
+    \caption{Diagnóstico de la luminaria a partir de la corriente}
+    \label{tab:diagnostico}
+    \begin{tblr}{width=\linewidth, colspec={|Q[l]|Q[l]|X[1,l]|}}
+        \hline
+        \texttt{EN} & Corriente medida & Interpretación \\\hline
+        Activa & Dentro del rango esperado & Luminaria encendida y en funcionamiento normal \\\hline
+        Activa & Nula o muy baja & Luminaria o driver en falla, carga desconectada o fusible abierto \\\hline
+        Activa & Mayor que la esperada & Sobrecarga o falla del driver \\\hline
+        Inactiva & Nula & Luminaria apagada \\\hline
+        Inactiva & Presente & TRIAC en cortocircuito, la falla típica de un relé de estado sólido \\
+        \hline
+    \end{tblr}
+\end{table}
+
+\subsection{Medición de 12 V}
+
+La medición de \qty{12}{\V} registra la corriente que entrega la fuente AC/DC a las tiras y al cooler, y la envía al ADC del ESP32 por la señal \texttt{I\_12V}. Comparando el consumo con la animación en curso, se puede detectar una tira desconectada o en falla. En la plataforma actual, un sensor de efecto Hall se conecta directamente al ADC.
+
+\subsection{Control de temperatura}
+
+El gabinete está a la intemperie y expuesto al sol, por lo que su interior se calienta por encima de la temperatura ambiente. A eso se suma el calor de la propia electrónica, principalmente de la electrónica de potencia: la fuente AC/DC, el TRIAC del relé y el reductor. Sin ventilación, la temperatura interior puede acercarse a los límites de los componentes:
+
+\begin{itemize}
+    \item Los módulos ESP32, RFM95, A7670SA, NEO-6M y AHT10 están especificados para operar hasta \qty{85}{\degreeCelsius}.
+    \item La vida útil de los capacitores electrolíticos de las fuentes se reduce aproximadamente a la mitad por cada \qty{10}{\degreeCelsius} de aumento de temperatura.
+    \item La corriente que puede conducir el TRIAC disminuye a medida que aumenta su temperatura.
+\end{itemize}
+
+Por eso es importante mantener el gabinete a temperatura controlada. El AHT10 mide la temperatura y la humedad interiores, conectado al ESP32 por I\textsuperscript{2}C. El mando del cooler, un desarrollo nuevo, adapta la señal PWM del ESP32 para variar la velocidad del cooler de \qty{12}{\V}. Con esto, el ESP32 ajusta la velocidad del cooler para mantener la temperatura por debajo de un valor de referencia. El tacómetro permite detectar un cooler detenido. Frente a un cooler siempre encendido, la velocidad variable reduce el consumo, el ruido, el desgaste y el ingreso de polvo. La temperatura, la humedad y las fallas del cooler se informan por telemetría.
+
+\subsection{Alimentación}
+
+Cada equipo se alimenta de la red de \qty{220}{\V} CA. La Tabla~\ref{tab:alimentacion} resume las tres etapas de alimentación. La luminaria se alimenta de la red a través del relé, no de estas fuentes.
+
+La fuente AC/DC y el reductor son productos comerciales. Se optó por ellos para reducir costos: existen en el mercado fuentes de estas características a un precio menor que el que implicaría diseñarlas y fabricarlas, por lo que se considera más conveniente utilizar fuentes comerciales que encarar un desarrollo propio. El aporte del proyecto se concentra en los bloques que no tienen un equivalente comercial adecuado: el relé con diagnóstico, la medición y el control de temperatura.
+
+\begin{table}[H]
+    \centering
+    \caption{Etapas de alimentación de un equipo}
+    \label{tab:alimentacion}
+    \begin{tblr}{width=\linewidth, colspec={|X[1.2,l]|X[.8,l]|X[1,l]|X[1.4,l]|}}
+        \hline
+        Etapa & Entrada & Salida & Alimenta \\\hline
+        Fuente AC/DC comercial, aislada & \qty{220}{\V} CA de la red & \qty{12}{\V} CC, \qty{21}{\A} (\qty{252}{\W}) & Tres tiras RGB, cooler y reductor \\\hline
+        Reductor buck comercial, de salida fija & \qty{12}{\V} CC & \qty{5}{\V} CC, \qty{3}{\A} (\qty{15}{\W}) & Dev kit del ESP32, A7670SA, NEO-6M y AHT10 \\\hline
+        Regulador del dev kit del ESP32 & \qty{5}{\V} CC & \qty{3,3}{\V} CC & ESP32, RFM95, lógica del relé y medición de \qty{12}{\V} \\
+        \hline
+    \end{tblr}
+\end{table}
+
+Las tiras RGB son la carga principal del riel de \qty{12}{\V} y determinan la potencia de la fuente AC/DC. El riel de \qty{5}{\V} debe soportar los picos de corriente del módem LTE al transmitir.
+
+\subsection{Interconexión de pines}
+
+\begin{figure}[H]
+    \centering
+    \resizebox{\linewidth}{!}{\input{diagrama-pines}}
+    \caption{Interconexión de señales y alimentaciones entre el ESP32 y los módulos de un equipo}
+    \label{fig:pines}
+\end{figure}
+
+Las flechas indican el sentido de cada señal. \texttt{EN} habilita el relé; \texttt{I\_LUM} e \texttt{I\_12V} son las mediciones de corriente de la luminaria y de \qty{12}{\V}. El cruce por cero se resuelve dentro del circuito del relé. Cada módulo indica de qué riel se alimenta: \qty{12}{\V} de la fuente AC/DC, \qty{5}{\V} del reductor y \qty{3,3}{\V} del regulador del dev kit. Para el relé y la medición de \qty{12}{\V} se propone \qty{3,3}{\V}, porque sus salidas van al ADC. Todas las masas de baja tensión son comunes; el lado de \qty{220}{\V} del relé está aislado.
+
+\subsection{Pinout tentativo}
+
+La Tabla~\ref{tab:pinout} indica el uso de cada pin del ESP32-WROOM-32D. Los pines marcados como \emph{Firmware} ya están en uso en la plataforma. Los marcados como \emph{Propuesto} se asignan a los bloques nuevos entre los pines libres. GPIO5 y GPIO39 quedan libres como reserva.
+
+\begin{table}[H]
+    \centering
+    \caption{Pinout tentativo del ESP32-WROOM-32D}
+    \label{tab:pinout}
+    \begin{tblr}{width=\linewidth, colspec={|Q[l]|X[1.4,l]|X[1.2,l]|Q[l]|}}
+        \hline
+        GPIO & Señal & Dispositivo & Estado \\\hline
+        0 & Selección de arranque (botón BOOT) & ESP32 & Reservado \\\hline
+        1 y 3 & TX y RX de la consola serie & Puerto USB & Reservado \\\hline
+        2 & RESET & RFM95 & Firmware \\\hline
+        4 & Entrada de habilitación, activa en bajo & Entrada de habilitación & Firmware \\\hline
+        5 & -- & -- & Libre \\\hline
+        6 a 11 & Memoria flash interna & ESP32 & Reservado \\\hline
+        12, 13, 14 y 15 & MISO, MOSI, SCK y NSS (SPI) & RFM95 & Firmware \\\hline
+        16 & TX del ESP32 hacia RXD & NEO-6M (master) & Firmware \\\hline
+        17 & PWM & Mando del cooler & Propuesto \\\hline
+        18 & RX del ESP32 desde TXD & A7670SA (master) & Firmware \\\hline
+        19 & TX del ESP32 hacia RXD & A7670SA (master) & Firmware \\\hline
+        21 y 22 & SDA y SCL (I\textsuperscript{2}C) & AHT10 & Firmware \\\hline
+        23 & Tacómetro & Cooler & Propuesto \\\hline
+        25, 26 y 27 & Datos de las tiras 1, 2 y 3 & Tiras RGB & Firmware \\\hline
+        32 & DIO0 (interrupción) & RFM95 & Firmware \\\hline
+        33 & Habilitación (\texttt{EN}) & Relé de estado sólido & Firmware \\\hline
+        34 & RX del ESP32 desde TXD (solo entrada) & NEO-6M (master) & Firmware \\\hline
+        35 & Corriente de la luminaria (\texttt{I\_LUM}), ADC1 & Relé de estado sólido & Propuesto \\\hline
+        36 & Corriente de \qty{12}{\V} (\texttt{I\_12V}), ADC1 & Medición de \qty{12}{\V} & Firmware \\\hline
+        39 & -- (solo entrada, ADC1) & -- & Libre \\
+        \hline
+    \end{tblr}
+\end{table}
+
+GPIO33 ya es la salida que enciende la luminaria y GPIO36 ya lee la corriente de \qty{12}{\V}; el desarrollo nuevo cambia el circuito conectado, no el pin. GPIO2, GPIO12 y GPIO15 son pines de configuración de arranque, y el firmware ya los maneja para que no afecten el inicio.
+
+\section{Información general del proyecto}
+
+\subsection{Problema}
+
+Se busca programar animaciones para fechas especiales y mostrarlas de forma coordinada en varios equipos. No alcanza con enviar la misma orden: las demoras de la red, los reinicios y las diferencias entre relojes pueden desfasar las animaciones.
+
+El firmware ya permite coordinar los equipos de un grupo. El proyecto medirá el desfase y validará la recuperación después de cortes y reinicios.
+
+Cada equipo también debe funcionar sin mantenimiento frecuente. El relé comercial de la luminaria de calle no informa si la carga falló o si quedó en corto. Además, la electrónica genera calor dentro de un gabinete expuesto al sol. Se propone diagnosticar la luminaria, regular la temperatura con un sistema de control y detectar fallas a distancia.
+
+\subsection{Trabajo previo y desarrollo nuevo}
+
+El proyecto parte de una plataforma desarrollada durante este año por mí para un trabajo antes de este anteproyecto. Pongo a consideración de la cátedra lo desarrollado hasta la fecha y propongo que se evalúe como aporte el desarrollo nuevo.
+
+\begin{table}[H]
+    \centering
+    \caption{Trabajo previo y desarrollo nuevo}
+    \label{tab:trabajo}
+    \begin{tblr}{width=\linewidth, colspec={|Q[l]|X[1,l]|X[1.05,l]|}}
+        \hline
+        Parte & Trabajo previo & Desarrollo nuevo \\\hline
+        Animaciones RGB & Control de tres tiras y efectos; cálculo a partir de un reloj común & Medición y validación del desfase entre equipos \\\hline
+        Sincronización & Órdenes numeradas con hora de ejecución y reloj compartido dentro de un grupo & Ensayos de precisión y recuperación dentro de un grupo \\\hline
+        Comunicaciones & LoRa para hasta 25 equipos por grupo, LTE/MQTT y SMS & Telemetría del relé y del cooler \\\hline
+        Interfaz & Interfaz web en Raspberry Pi para programar y controlar animaciones & Integración con las órdenes del grupo y vista de cada equipo \\\hline
+        Potencia & Relé y fuentes comerciales & Relé de estado sólido de \qty{220}{\V} CA, sus protecciones y su diseño térmico \\\hline
+        Analógica & Sensor de corriente de \qty{12}{\V} conectado directamente al ADC & Cruce por cero y medición de corriente de la luminaria y de \qty{12}{\V} \\\hline
+        Medición y control & Temperatura y humedad con un AHT10 en el master, sin regulación & AHT10 en todos los equipos; control térmico, modelo del gabinete y control del cooler \\
+        \hline
+    \end{tblr}
+\end{table}
+
+\subsection{Cobertura de la consigna}
+
+\begin{table}[H]
+    \centering
+    \caption{Cobertura de la consigna}
+    \label{tab:consigna}
+    \begin{tblr}{width=\linewidth, colspec={|X[1,l]|X[2.6,l]|}}
+        \hline
+        Requisito & Cómo se cubre \\\hline
+        Electrónica digital & ESP32, control de tres tiras direccionables, animaciones en tiempo real \\\hline
+        Electrónica analógica & Cruce por cero con comparador, corriente de la luminaria con transformador y corriente de \qty{12}{\V} con amplificador \\\hline
+        Electrónica de potencia & Relé con TRIAC para \qty{220}{\V} CA, aislación, protecciones y disipación \\\hline
+        Sistema de control & Medición de temperatura y humedad con un AHT10, regulación de temperatura en lazo cerrado y diagnóstico de la luminaria \\\hline
+        Comunicaciones & LoRa entre el master y sus esclavos, LTE/MQTT y SMS \\\hline
+        Interfaz visual & Animaciones RGB e interfaz web para programarlas y supervisar los equipos \\
+        \hline
+    \end{tblr}
+\end{table}
+
+\clearpage
+\section{Especificaciones tentativas y alcances}
+
+\subsection{Especificaciones}
+
+\begin{table}[H]
+    \centering
+    \caption{Especificaciones tentativas}
+    \label{tab:especificaciones}
+    \begin{tblr}{width=\linewidth, colspec={|X[1,l]|X[2.6,l]|}}
+        \hline
+        Parte & Especificación tentativa \\\hline
+        Iluminación RGB & 3 tiras de LED direccionables, de 300 píxeles cada una, con animaciones programables \\\hline
+        Grupo & 1 master y hasta 24 esclavos, con animaciones sincronizadas \\\hline
+        Comunicaciones & LoRa entre equipos; LTE/MQTT y SMS en el master \\\hline
+        Luminaria de calle & Encendido y apagado con un relé de estado sólido propio para \qty{220}{\V} CA; carga a confirmar \\\hline
+        Diagnóstico & Medición de corriente de la luminaria y del consumo de \qty{12}{\V} \\\hline
+        Temperatura y humedad & Medición con un sensor AHT10 \\\hline
+        Control térmico & Regulación de temperatura en lazo cerrado con un cooler de velocidad variable \\\hline
+        Interfaz & Programación de animaciones y supervisión de los equipos desde una interfaz web \\
+        \hline
+    \end{tblr}
+\end{table}
+
+\subsection{Alcance}
+
+El proyecto comprende:
+
+\begin{itemize}
+    \item La integración de las animaciones programables y la sincronización de un grupo.
+    \item El desarrollo de un equipo completo, con relé propio, diagnóstico y control térmico.
+    \item La telemetría del relé y del cooler, y la supervisión de cada equipo desde la interfaz web.
+    \item La validación del grupo con \textbf{un master y cuatro esclavos}: medición del desfase y recuperación después de cortes y reinicios. Uno de los cinco equipos será el equipo completo; los otros cuatro pueden usar el relé y la refrigeración actuales.
+\end{itemize}
+
+\section{Fuentes de financiamiento}
+
+Capital propio y aportes directos del cliente.
+
+\section{Recursos disponibles}
+
+\begin{table}[H]
+    \centering
+    \caption{Recursos disponibles}
+    \label{tab:recursos}
+    \begin{tblr}{width=\linewidth, colspec={|X[4,l]|X[1,l]|}}
+        \hline
+        Recurso & Estado \\\hline
+        Osciloscopio, sonda diferencial y multímetro & Propios y del LSE \\\hline
+        Fuente con límite de corriente y carga electrónica & Propios y del LSE \\\hline
+        Termómetro de referencia, termocuplas y registrador & Propios y del LSE \\\hline
+        Lugar de trabajo & Propios y del LSE \\
+        \hline
+    \end{tblr}
+\end{table}
+
+\section{Mejoras futuras}
+
+\begin{itemize}
+    \item Sincronizar varios grupos, cada uno con su master y sus esclavos, para mostrar la misma animación en instalaciones de cientos de equipos.
+    \item Actualizar el firmware de los equipos en forma remota.
+\end{itemize}
+
+\section{Bibliografía}
+
+\nocite{*}
+\printbibliography[heading=none]
+
+\clearpage
+\phantomsection
+\section*{Autoevaluación}
+\addcontentsline{toc}{section}{Autoevaluación}
+\markboth{Autoevaluación}{}
+
+El proyecto se considera factible. Los principales riesgos son los ensayos a \qty{220}{\V}, la compatibilidad del TRIAC con la luminaria y la ventilación del gabinete. Se abordarán por separado antes de integrar el sistema. La numeración sigue la de la consigna.
+
+\phantomsection
+\subsection*{Temática del proyecto}
+\addcontentsline{toc}{subsection}{Temática del proyecto}
+
+\begin{singlespace}
+\begin{longtblr}[
+    caption={Autoevaluación: temática del proyecto},
+    label={tab:tematica}
+]{width=\linewidth, colspec={|Q[l]|X[1,l]|X[1.5,l]|}}
+    \hline
+    N.º & Pregunta & Respuesta y justificación \\\hline
+    1 & ¿Es un proyecto en sí mismo? & Sí. Incluye hardware, control y ensayos propios. Se integra a una plataforma existente, que se declara como trabajo previo. \\\hline
+    2 & ¿Es inédito, original o innovador? & No se afirma que sea inédito. El aporte es integrar animaciones RGB sincronizadas dentro de un grupo con un relé con diagnóstico, control térmico y telegestión. \\\hline
+    3 & ¿Se cuenta con el conocimiento integral? & En parte. Hay experiencia en sistemas embebidos y comunicaciones. Se profundizará en potencia, control térmico y diseño analógico. \\\hline
+    4.a & ¿Hace falta adquirir conocimientos? & Sí: principalmente la conmutación de cargas de CA. \\\hline
+    4.b & ¿Hay conocimientos de las cátedras por consolidar? & Sí, en control, electrónica de potencia y electrónica analógica. El proyecto permite aplicarlos en conjunto. \\\hline
+    4.c & ¿Se consultará a docentes? & Sí: especialmente consideraciones de seguridad para la carga de CA. \\\hline
+    4.d & ¿Hay temas nuevos para investigar? & Sí: sincronización de múltiples dispositivos por red, conmutación de drivers LED con TRIAC, distancias de aislación y protecciones. \\\hline
+    4.e & ¿Se usarán herramientas experimentales? & Sí: simulación de la etapa analógica y mediciones con osciloscopio. \\\hline
+    4.f & ¿Existe estado del arte? & Sí. Existen soluciones de telegestión, iluminación RGB programable y sincronización. En la búsqueda preliminar no encontré un equipo que integre todas estas funciones. \\\hline
+    4 & ¿Reemplaza tecnología existente? & Sí. En el prototipo reemplaza el relé comercial y el circuito actual de medición de corriente de \qty{12}{\V}. \\\hline
+    5 & ¿Esa tecnología es nacional o extranjera? & No hay tecnología estrictamente nacional. Los componentes que se van a comprar se consiguen en el país, pero se fabrican en el exterior. \\\hline
+    6 & ¿El costo de desarrollo es elevado? & Se evaluará cuando se definan los componentes. Parte del hardware y el instrumental ya están disponibles. \\\hline
+    7 & ¿Se cuenta con las herramientas necesarias? & Sí, para el firmware y las mediciones. \\\hline
+    8 & ¿Hay materiales difíciles de conseguir? & En general la mayoría de los componentes los dispongo. Queda a confirmar lo necesario para el relé de estado sólido. \\\hline
+    9 & ¿Existen alternativas? & Sí. Un relé comercial, por ejemplo, reemplazaría uno de los bloques, pero no reemplaza el diseño propio. \\
+    \hline
+\end{longtblr}
+\end{singlespace}
+
+\phantomsection
+\subsection*{Desarrollo de un producto existente}
+\addcontentsline{toc}{subsection}{Desarrollo de un producto existente}
+
+\begin{singlespace}
+\begin{longtblr}[
+    caption={Autoevaluación: desarrollo de un producto existente},
+    label={tab:producto}
+]{width=\linewidth, colspec={|Q[l]|X[1,l]|X[1.5,l]|}}
+    \hline
+    N.º & Pregunta & Respuesta y justificación \\\hline
+    1 & ¿Es una innovación? & En parte, sí. No hay muchos sistemas que resuelvan todo esto. \\\hline
+    2 & ¿Utiliza nuevas tecnologías? & Combina tecnologías conocidas. \\\hline
+    3 & ¿Busca reducir peso y volumen? & No. El cooler y el disipador de hecho pueden aumentarlos. \\\hline
+    4 & ¿Busca reducir costos? & No es un objetivo del prototipo. \\\hline
+    5 & ¿Busca mayor confiabilidad? & Busca limitar la temperatura y detectar fallas. Se comprobará con ensayos. \\\hline
+    6 & ¿Los componentes son económicos y accesibles? & Sí. La mayoría son módulos comerciales que se consiguen en el mercado local (ESP32, RFM95, A7670SA, NEO-6M, AHT10) y cuyo costo es menor que el de las soluciones basadas en PLC. \\\hline
+    7 & Si no se comercializa, ¿tiene utilidad académica? & Sí. Creo que tiene valor académico la implementación de toda la red y el sincronismo entre tantos dispositivos por LoRa. \\
+    \hline
+\end{longtblr}
+\end{singlespace}

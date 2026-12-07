@@ -1,7 +1,7 @@
 /**
  * @file sx127x.c
  * @brief See sx127x.h. Register map and formulas from the Semtech SX1276/77/78/79
- *        datasheet (docs/sx1276_77_78_79.pdf), LoRa mode only.
+ *        datasheet (docs/datasheets/sx1276_77_78_79.pdf), LoRa mode only.
  */
 
 #include <string.h>

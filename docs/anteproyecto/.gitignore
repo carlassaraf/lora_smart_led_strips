@@ -1,0 +1,17 @@
+# Salidas de LaTeX: todo va a build/ (ver latexmkrc). Solo se versiona el PDF.
+build/*
+!build/anteproyecto.pdf
+
+# Auxiliares sueltos si se compila sin latexmk
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.run.xml
+*.synctex.gz
+*.toc
+/*.pdf

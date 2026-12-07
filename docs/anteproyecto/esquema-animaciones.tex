@@ -1,0 +1,56 @@
+\begin{tikzpicture}[nota/.style={font=\footnotesize, text=darkgray}]
+  \newcommand{\cuerpo}{\draw[gray, fill=UTNGray] (-.32,0) rectangle (.32,2.3);}
+  % #1: x, #2: y inicial, #3: y final, #4: color
+  \newcommand{\tramo}[4]{\fill[#4] ({#1-.06},{#2}) rectangle ({#1+.06},{#3});}
+  \foreach \grupo/\nombre/\descr in {
+      0/Relleno/{los píxeles se encienden\\de a uno},
+      1/Ping-pong/{un píxel recorre la tira\\y vuelve},
+      2/Colores rotativos/{cada tira pasa su color\\a otra},
+      3/Rotación/{un diseño guardado\\se desplaza}} {
+    \node[font=\small\bfseries, anchor=base] at (\grupo*4.3+1.35,3.5) {\nombre};
+    \node[nota, align=center, anchor=north] at (\grupo*4.3+1.35,3.4) {\descr};
+    \draw[gray] (\grupo*4.3-.5,0) -- (\grupo*4.3+3.2,0);
+    \foreach \paso in {0,...,3} {
+      \node[nota, below] at (\grupo*4.3+\paso*.9,0) {\the\numexpr\paso+1\relax};
+    }
+  }
+  \foreach \paso in {0,...,3} {
+    \begin{scope}[xshift=\paso*.9cm]
+      \cuerpo
+      \foreach \posx in {-.19,0,.19} {
+        \tramo{\posx}{.15}{2.15}{darkgray}
+        \tramo{\posx}{.15}{.15+.5*(\paso+1)}{First}
+      }
+    \end{scope}
+  }
+  \foreach \paso/\posy in {0/.4, 1/1.2, 2/1.95, 3/1.2} {
+    \begin{scope}[xshift=4.3cm+\paso*.9cm]
+      \cuerpo
+      \foreach \posx in {-.19,0,.19} {
+        \tramo{\posx}{.15}{2.15}{darkgray}
+        \tramo{\posx}{\posy}{\posy+.12}{orange}
+      }
+    \end{scope}
+  }
+  \foreach \paso/\colA/\colB/\colC in {0/red/green!70!black/blue, 1/blue/red/green!70!black,
+                           2/green!70!black/blue/red, 3/red/green!70!black/blue} {
+    \begin{scope}[xshift=8.6cm+\paso*.9cm]
+      \cuerpo
+      \tramo{-.19}{.15}{2.15}{\colA}
+      \tramo{0}{.15}{2.15}{\colB}
+      \tramo{.19}{.15}{2.15}{\colC}
+    \end{scope}
+  }
+  \foreach \paso/\colA/\colB/\colC/\colD in {0/red/orange/green!70!black/blue, 1/blue/red/orange/green!70!black,
+                              2/green!70!black/blue/red/orange, 3/orange/green!70!black/blue/red} {
+    \begin{scope}[xshift=12.9cm+\paso*.9cm]
+      \cuerpo
+      \foreach \posx in {-.19,0,.19} {
+        \tramo{\posx}{.15}{.65}{\colA}
+        \tramo{\posx}{.65}{1.15}{\colB}
+        \tramo{\posx}{1.15}{1.65}{\colC}
+        \tramo{\posx}{1.65}{2.15}{\colD}
+      }
+    \end{scope}
+  }
+\end{tikzpicture}

@@ -1,18 +1,26 @@
-# Columna RGB — Firmware Architecture
+# LoRa Smart LED Strips — Firmware Architecture
 
-ESP-IDF (v6.0-dev) firmware for an ESP32 driving 3 addressable RGB LED strips,
-connected via an A76XX-family (SIM7600-personality) cellular modem, controlled
-over MQTT with an SMS backup channel. This document is the single reference
-for how the system is built, why it's built that way, and what its known
-sharp edges are. Read it alongside the Doxygen comments in each component's
+ESP-IDF (v6.0) firmware for the LoRa Smart LED Strips units: an ESP32
+driving 3 addressable RGB LED strips. Units are grouped into installations
+that stay in sync over LoRa; the master of each group connects to an MQTT
+broker through an A76XX-family (SIM7600-personality) cellular modem, with an
+SMS backup channel. This document is the single reference for how the
+firmware is built, why it's built that way, and what its known sharp edges
+are. Read it alongside the Doxygen comments in each component's
 headers/`.c` files, which go into more line-level detail than reproduced here.
-§1–§11 describe the firmware as built; §12 is the plan for LoRa
-master/slave installations, which is not implemented yet.
 
-This project has exactly two maintained documents: this one, and
-[`GUIA_PRUEBAS_CLIENTE.md`](GUIA_PRUEBAS_CLIENTE.md) (a Spanish client-facing
-test guide). Everything else under `docs/` is vendor reference material
-(datasheets), not authored documentation.
+Current as of firmware **2.3.0**. §1–§11 describe the components; they were
+written for the single-device firmware 1.x, and where 2.x replaced that
+behaviour (MQTT topics, device ID, the command path) §12 is authoritative.
+§12 started as the design for LoRa master/slave installations and is now
+mostly implemented: §12.17 lists what is and what isn't. For the MQTT
+contract of 2.x (topics, orders, JSON status) the reference is
+[`MQTT_GUIDE.md`](MQTT_GUIDE.md).
+
+For the rest of the documentation (MQTT guides, release and test guides,
+datasheets, the thesis documents) see the index in [`README.md`](README.md).
+Source paths in this document (`components/`, `main/`, `tools/`,
+`partitions.csv`, ...) are relative to [`firmware/`](../firmware/).
 
 ## 1. Components
 
@@ -117,6 +125,11 @@ regardless of which internal task triggered it.
   single retry while stuck reconnecting.
 
 ### 3.5 MQTT command grammar & security
+
+> **Firmware 1.x.** In 2.x display commands arrive as numbered orders on
+> `<p>/<inst>/cmd` and maintenance commands on `<p>/<inst>/<group>/<unit>/cmd`
+> (§12.8, [`MQTT_GUIDE.md`](MQTT_GUIDE.md)). The command grammar and the
+> payload rules below still apply.
 
 Commands arrive on `CONFIG_CELLULAR_MQTT_SUB_TOPIC` (default `columna/led`).
 Grammar: **first 3 characters are the command, the rest is the payload**, no
@@ -365,6 +378,10 @@ driving a status LED, unrelated to the `frame_mngr`-owned RGB strips:
   owns the pin for that initial sliver of boot time.
 
 ### 3.10 MQTT log topic, device ID & timestamps
+
+> **Firmware 1.x.** In 2.x log lines go to `<p>/<inst>/log`, prefixed with
+> the unit label (`1/G01/U00`) instead of `CONFIG_DEVICE_ID`, and status is
+> JSON on per-unit topics (§12.9, [`MQTT_GUIDE.md`](MQTT_GUIDE.md) §5).
 
 `CONFIG_CELLULAR_MQTT_PUB_TOPIC` (default `columna/log`) receives
 human-readable log lines: command-received acks, rejected-command reports,
@@ -928,13 +945,13 @@ this document intentionally doesn't duplicate every field, only the ones
 load-bearing for understanding the design.
 
 
-## 12. Planned: LoRa installations (master/slave)
+## 12. LoRa installations (master/slave)
 
-> **Status: design plan, not implemented.** §1–§11 describe the firmware as
-> it runs today. This section describes where it's going, what has to change
-> in the existing components to get there, and what's still open (§12.15).
-> Move each part into the main sections as it lands. It reflects the
-> review rounds up to 2026-11-02; what's still open is in §12.15.
+> **Status: mostly implemented (firmware 2.x).** This section started as the
+> design plan, written over the review rounds up to 2026-11-02. What is
+> implemented and what is still pending is in §12.17; open questions are in
+> §12.15. Parts marked as plans (backbone between masters, OTA, private
+> broker) are not built yet.
 
 ### 12.1 Requirements
 
@@ -1132,9 +1149,10 @@ git (a local `sdkconfig` fragment on the build machine).
 
 #### 12.4.1 Where things run
 
-Today's backend ([`mqtt-app`](https://github.com/carlassaraf/mqtt-app)) is a
-FastAPI + paho kiosk app on a Raspberry Pi at the client site, with a
-hand-edited device list in `config.json`. For installations it needs:
+Today's backend, the [LoRa Smart LED Strips App](../app/) (`app/`, a
+submodule of this repo), is a FastAPI + paho kiosk app on a Raspberry Pi at
+the client site. It already runs the installation manager (order numbering,
+§12.8) and reads the JSON status topics. The target setup is:
 
 - **One always-on backend on a small cloud VM** (any ~USD 5/month
   instance): the broker plus an **installation manager**. The installation
@@ -1142,7 +1160,7 @@ hand-edited device list in `config.json`. For installations it needs:
   keeps an inventory (`installations`, `units` keyed by `(inst, group,
   unit)` with `hwid`, GPS, fw, last-seen), learned from what the units
   report, plus optionally the flashing station's logs (§12.3.2). It also
-  serves the device list. It can live in the same `mqtt-app` repo, reusing
+  serves the device list. It can live in the same app repo, reusing
   its stack (FastAPI + paho + sqlite), but runs as its own process on the
   VM.
 - **The kiosk stays a client**: it controls **installations**, not devices,
@@ -1758,7 +1776,7 @@ active slot's CRC and falls back to the other slot if it's corrupt.
 
 The flashing station writes `frames_0` (and the per-unit `identity` image)
 in the same `esptool` call as everything else. The offsets in
-[`tools/README.md`](../tools/README.md) change accordingly.
+[`firmware/tools/README.md`](../firmware/tools/README.md) change accordingly.
 
 ### 12.12 OTA: firmware and frames
 
@@ -1895,7 +1913,7 @@ On each group's own channel, so groups update in parallel:
 | `led_indicator`, `luminaria_input`, sensors | No change. |
 | `partitions.csv`, `sdkconfig.defaults`, `tools/` | New layout (§12.11), rollback, signed-app verification; `build_frames_blob.py` adds the frames header; a flashing-station script (CSV → `identity` image → flash → `id check` → sticker text + log), §12.3.2 |
 | New | `identity` (+ serial shell), `sx127x`, `lora_link`, `status` (§12.2), `gps` (NEO-6M, §3.6.2) |
-| Backend (`mqtt-app`) | VPS with Docker Compose: Mosquitto + installation manager (§12.4.2). The manager numbers and stamps every order (§12.8), publishes the active logic version and drives rollouts (§12.12), serves signed firmware and frames images, and keeps an inventory learned from `hello`/status. The kiosk controls installations through the manager and reads status from JSON topics (§12.9). |
+| Backend (`app/`) | VPS with Docker Compose: Mosquitto + installation manager (§12.4.2). The manager numbers and stamps every order (§12.8), publishes the active logic version and drives rollouts (§12.12), serves signed firmware and frames images, and keeps an inventory learned from `hello`/status. The kiosk controls installations through the manager and reads status from JSON topics (§12.9). |
 | `CONFIG_DEVICE_ID` | Retired: one binary can't carry a per-device ID. The MQTT client ID becomes `columna-<inst>-<group>-<unit>`, and `message_prefix()` uses `7/G03/U12`. |
 
 ### 12.14 Boot sequence (target) & pin map
@@ -2001,10 +2019,10 @@ Decided:
 Phases 2 and 3 both have to be done before the first multi-group
 installation goes live.
 
-### 12.17 Implementation status (firmware 2.0.0)
+### 12.17 Implementation status (firmware 2.3.0)
 
-Implemented for the first test (one installation, one group of 5 units),
-each feature in its own commit:
+Implemented in 2.0.0 for the first test (one installation, one group of 5
+units), each feature in its own commit:
 
 | Part | Where | Notes |
 |---|---|---|
@@ -2018,8 +2036,20 @@ each feature in its own commit:
 | MQTT plumbing (§12.4.3) | `components/cellular` | 512-byte payloads, multiple subscriptions, retained delivery, Last Will, persistent session, IMEI getter, SMS hook, smooth SNTP. |
 | Master location (§3.6.2) | `components/gps`, `main/main.c` | NEO-6M NMEA on UART2 (RX GPIO34, TX GPIO16, 9600 baud). Checked at boot and every 5 min; `hello` + status JSON. Optional. |
 | Installation app (§12.8, §12.9) | `main/` | Order rules, scene relay + retained scene, JSON status, hello/online, SMS routing, `NET0/1` on the master's maintenance topic. **Interim:** an order gap is logged and applied anyway (no neighbour to catch up from in a one-group installation). Orders whose `at` isn't usable (master's clock not synced yet) apply at local now + lead. |
-| Flashing station and tests | `tools/` | `make_release.py`, `flash_unit.py`, `test_boot_cycles.py`, `test_installation.py` (stand-in for the installation manager). Operator guide: `docs/GUIA_GRABACION_Y_PRUEBAS.md`. |
-| Backend changes | `docs/BACKEND_CHANGES.md` | What `mqtt-app` needs: installation manager with numbering, topic routing, JSON status. |
+| Flashing station and tests | `tools/` | `make_release.py`, `flash_unit.py`, `test_boot_cycles.py`, `test_installation.py` (stand-in for the installation manager). Operator guide: `docs/release-testing/GUIA_GRABACION_Y_PRUEBAS.md`, release procedure: `docs/release-testing/RELEASE.md`. |
+| Backend contract | [`MQTT_GUIDE.md`](MQTT_GUIDE.md) | Topics, orders and numbering rules (§3.4 there), JSON status. Implemented by the LoRa Smart LED Strips App (`app/`): installation manager with numbering, topic routing, JSON status. |
+
+Changes since 2.0.0, from the bring-up on hardware and the 5-unit test:
+
+| Version | Change | Where |
+|---|---|---|
+| 2.1.x | Units boot showing frame 3 with the loop off, as if `FRM3` had been sent (§4.1) | `components/frame_mngr` |
+| 2.1.x | Radio: DIO0 interrupt on GPIO32 with boot test, reset pulse on recovery verified, pull-up on NRESET, link diagnostics (§12.7) | `components/sx127x` |
+| 2.1.x | Modem UART pins changed to match the board; a modem left in data mode is recovered; no SMS right after the first connect (§3.6) | `components/cellular` |
+| 2.1.6 | Master status published every minute instead of every 5 (`APP_STATUS_PERIOD_MS`) | `main/` |
+| 2.2.0 | Master location from a NEO-6M on UART2; the A7670 GNSS boot fix is gone (§3.6.2) | `components/gps`, `main/main.c` |
+| 2.2.x | AHT10 only on masters, retried every 5 min until it answers; sensors that NACK the calibrate command but measure are accepted | `components/aht10_sense` |
+| 2.3.0 | LoRa TX power up to +20 dBm (`RegPaDac = 0x87`, OCP 240 mA); `LORA_TX_POWER_DBM` set to 20 in `sdkconfig.defaults` (Kconfig default 14), §12.7 | `components/sx127x`, `sdkconfig.defaults` |
 
 **Not implemented yet:** the backbone between masters (§12.5: clock tree
 across groups, scene convergence between masters, group-channel selection,
@@ -2028,6 +2058,7 @@ must be in the first *deployed* release (not needed for the bench test);
 logic-version follower mode; private broker. A multi-group installation
 needs the backbone before it can stay in sync across groups.
 
-**Not yet verified on hardware:** everything above compiles cleanly (ESP-IDF
-v6.0-dev), but has not run on a board yet. The 5-unit test is the first time
-it does.
+**Hardware:** 2.0.0 compiled cleanly but had not run on a board; the
+fixes listed above come from bringing it up on hardware for the 5-unit test.
+The multi-group parts (backbone) remain unverified, since they aren't
+built.
